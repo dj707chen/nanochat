@@ -1,9 +1,16 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Test Engine class. Example run:
 
 python -m pytest tests/test_engine.py -v
 """
 
+# [AI] BACKGROUND: text generation is autoregressive: the model predicts one next token, we append it, and repeat.
+# [AI] Naively every step would re-process the whole prompt. Instead the Engine uses a KV cache: in each attention
+# [AI] layer, the Keys and Values of tokens already processed are stored, so each new step only computes the NEW
+# [AI] token's K/V and attends over the cached ones (cost per step ~ linear instead of re-doing everything).
+# [AI] These tests check (a) the KVCache bookkeeping and (b) the Engine's sampling logic (seeds, temperature,
+# [AI] multi-sample generation, length limits) using a fake model, so no GPU or checkpoint is required.
 import torch
 from nanochat.engine import KVCache, Engine
 from dataclasses import dataclass
@@ -11,7 +18,12 @@ from dataclasses import dataclass
 
 # -----------------------------------------------------------------------------
 # Mock classes for testing Engine without loading a real model
+# [AI] A real model would make tests slow and non-deterministic, and would couple them to model code. The Engine
+# [AI] only needs a few things from the model/tokenizer (config, forward(), get_device(); encode_special/
+# [AI] get_bos_token_id), so tiny fakes ("mocks") that implement just those are enough to exercise Engine logic.
 
+# [AI] (@dataclass auto-generates __init__ so MockConfig(n_head=4, ...) works; the Engine reads these fields to
+# [AI] size its KV cache: per-head dim = n_embd // n_head = 16, 2 layers, 4 KV heads.)
 @dataclass
 class MockConfig:
     """Minimal config for Engine tests."""
@@ -22,6 +34,9 @@ class MockConfig:
     sequence_len: int = 128
 
 
+# [AI] Returns all-zero logits => softmax gives a UNIFORM distribution over the vocabulary. That makes sampling
+# [AI] statistics predictable: any two independent samples collide with probability 1/vocab_size, so tests can
+# [AI] distinguish "independent sampling" from "copied token" with overwhelming probability.
 class MockModel:
     """
     Mock model that returns uniform logits over the vocab.
@@ -40,6 +55,8 @@ class MockModel:
         """Return uniform logits so sampling is spread across vocab."""
         B, T = ids.shape
         # With FA3, flash_attn_with_kvcache updates cache in-place and we advance position
+        # [AI] The Engine allocates the KV cache and expects the model to fill it and advance the position; a real
+        # [AI] model's attention layers write K/V; the mock only advances the position counter by T new tokens.
         if kv_cache is not None:
             kv_cache.advance(T)
         # Uniform logits -> equal probability for all tokens
@@ -47,6 +64,9 @@ class MockModel:
         return logits
 
 
+# [AI] Stand-in tokenizer: each UTF-8 byte is its own token (ids 0-255) and a few special ids follow. The Engine
+# [AI] uses the special tokens to detect tool-call syntax and end-of-turn (assistant_end / bos end a sample).
+# [AI] NOTE: with uniform logits those two end tokens are sampled occasionally, so rows can finish early.
 class ByteTokenizer:
     """
     Simple byte-level tokenizer for testing.
@@ -81,6 +101,11 @@ class ByteTokenizer:
         byte_tokens = [t for t in tokens if t < 256]
         return bytes(byte_tokens).decode("utf-8", errors="replace")
 
+# [AI] KVCache bookkeeping. Layout: one big tensor per K and V of shape (layers, batch, seq_len, heads, head_dim);
+# [AI] `cache_seqlens` records how many positions are filled. Checks: starts empty at position 0, advance()
+# [AI] moves the write pointer (the amount of valid cached context), reset() empties it logically, and
+# [AI] get_layer_cache(i) returns just layer i's (batch, seq, heads, dim) slice -- a *view* sharing memory with the
+# [AI] big tensor, which is what lets attention write into the cache in place.
 def test_kv_cache_basic():
     """Test basic KVCache functionality for FA3."""
     batch_size = 2
@@ -121,6 +146,11 @@ def test_kv_cache_basic():
     assert v_layer0.shape == (batch_size, seq_len, num_heads, head_dim)
 
 
+# [AI] prefill() copies the first `pos` cached positions (and the position counter) from one cache to another.
+# [AI] Use case in Engine.generate: the prompt is processed ONCE with batch size 1, then copied into a bigger
+# [AI] cache with batch size num_samples so many completions can be sampled in parallel without recomputing the
+# [AI] prompt num_samples times. Also shows the destination may have a longer seq_len than the source.
+# [AI] (Only layer 0 / batch 0 are filled and checked, as a spot check of the copy.)
 def test_kv_cache_prefill():
     """Test KVCache.prefill() copies data correctly."""
     batch_size = 1
@@ -155,6 +185,10 @@ def test_kv_cache_prefill():
     assert (dst_cache.v_cache[0, 0, :16, :, :] == 2.0).all()
 
 
+# [AI] Regression test for a past bug (see docstring): the first generated token comes from the prefill logits,
+# [AI] which are identical for every sample (same prompt). It must still be sampled independently per sample
+# [AI] (the logits are expanded to num_samples rows, then sampled), otherwise all samples would begin with the
+# [AI] same token. The probability argument in the docstring is what makes this a reliable, non-flaky check.
 def test_multi_sample_first_token_diversity():
     """
     Test that when generating multiple samples, each sample gets an independently
@@ -198,6 +232,9 @@ def test_multi_sample_first_token_diversity():
     )
 
 
+# [AI] Sampling uses a dedicated torch.Generator seeded from `seed`, so a given (prompt, seed) pair must always
+# [AI] give the same text, even at temperature 1.0. Reproducibility matters for debugging and for evals where
+# [AI] results should be repeatable. Three runs per seed make accidental matches unlikely.
 def test_seed_reproducibility():
     """Same seed must produce identical output."""
     model = MockModel()
@@ -211,6 +248,9 @@ def test_seed_reproducibility():
         assert r1 == r2 == r3, "Same seed must produce identical output for the same prompt."
 
 
+# [AI] temperature=0 means greedy decoding (argmax, no randomness), so the seed must be irrelevant. With the
+# [AI] mock's all-equal logits argmax is simply a fixed choice; the invariant tested is that the RNG (and hence
+# [AI] the seed) has no influence on the output.
 def test_temperature_zero_determinism():
     """Temperature=0 is deterministic regardless of seed."""
     model = MockModel()
@@ -223,6 +263,9 @@ def test_temperature_zero_determinism():
     assert r1 == r2 == r3, "Temperature=0 must result in the same output for the same prompt regardless of seed."
 
 
+# [AI] The generation loop must stop after max_tokens new tokens (results contain prompt + generated tokens, hence
+# [AI] the subtraction). It may generate FEWER (the sampled end-of-turn tokens stop a row early and aren't
+# [AI] included), so the check is "<=" rather than "==".
 def test_max_tokens_respected():
     """Generation stops at max_tokens limit."""
     model = MockModel()
@@ -235,6 +278,8 @@ def test_max_tokens_respected():
         assert num_generated_tokens <= max_tokens, f"Generated {num_generated_tokens} tokens, expected max_tokens={max_tokens} or less."
 
 
+# [AI] num_samples=N must return exactly N independent sequences (N rows in the batched KV cache), for both the
+# [AI] single-row and many-row cases.
 def test_num_samples_count():
     """num_samples=N produces exactly N sequences."""
     model = MockModel()
@@ -246,6 +291,9 @@ def test_num_samples_count():
         assert len(results) == num_samples, f"Expected {num_samples} sequences from {num_samples} samples, got {len(results)}"
 
 
+# [AI] Counterpart of the reproducibility test: the seed must actually matter when sampling is stochastic. If
+# [AI] the seed were ignored (or a fixed one used), all 10 runs would be identical. With 5 uniformly random
+# [AI] tokens per run, identical outputs from all 10 seeds is vanishingly unlikely.
 def test_different_seeds_introduce_variation_when_temperature_nonzero():
     """With temperature > 0, different seeds should introduce sampling variation."""
     model = MockModel()

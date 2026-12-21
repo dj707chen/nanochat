@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Common utilities for nanochat.
 """
@@ -13,7 +14,13 @@ from filelock import FileLock
 # The dtype used for compute (matmuls, activations). Master weights stay fp32 for optimizer precision.
 # Linear layers cast their weights to this dtype in forward, replacing torch.amp.autocast.
 # Override with NANOCHAT_DTYPE env var: "bfloat16", "float16", "float32"
+# [AI] CONCEPT (mixed precision): modern GPUs have tensor cores that run matmuls much faster (and with half the
+# [AI] memory traffic) in 16-bit formats than in fp32. bfloat16 keeps fp32's exponent range (just fewer mantissa
+# [AI] bits), so training is stable without loss scaling; fp16 has a narrow range and normally needs a GradScaler.
+# [AI] Here we keep fp32 'master' weights for the optimizer and only run the compute in COMPUTE_DTYPE.
 _DTYPE_MAP = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+# [AI] INTENT: pick the dtype used for compute. Priority: explicit env var > CUDA capability > fp32 fallback.
+# [AI] Returns (dtype, human-readable reason string) so the reason can be logged by training scripts.
 def _detect_compute_dtype():
     env = os.environ.get("NANOCHAT_DTYPE")
     if env is not None:
@@ -21,6 +28,8 @@ def _detect_compute_dtype():
     if torch.cuda.is_available():
         # bf16 requires SM 80+ (Ampere: A100, A10, etc.)
         # Older GPUs like V100 (SM 70) and T4 (SM 75) only have fp16 tensor cores
+        # [AI] (major, minor) compute capability, e.g. (8, 0) for A100 and (9, 0) for H100; tuples compare
+        # [AI] lexicographically, so `>= (8, 0)` means 'Ampere or newer'.
         capability = torch.cuda.get_device_capability()
         if capability >= (8, 0):
             return torch.bfloat16, f"auto-detected: CUDA SM {capability[0]}{capability[1]} (bf16 supported)"
@@ -29,8 +38,11 @@ def _detect_compute_dtype():
         return torch.float32, f"auto-detected: CUDA SM {capability[0]}{capability[1]} (pre-Ampere, bf16 not supported, using fp32)"
     # Note: MPS on recent macOS also handles bf16 fine, opt in via NANOCHAT_DTYPE=bfloat16
     return torch.float32, "auto-detected: no CUDA (CPU/MPS)"
+# [AI] Evaluated once at import time; other modules import COMPUTE_DTYPE so the whole process agrees on one dtype.
 COMPUTE_DTYPE, COMPUTE_DTYPE_REASON = _detect_compute_dtype()
 
+# [AI] INTENT: purely cosmetic. Wraps the standard logging.Formatter to add ANSI terminal colors to log level
+# [AI] names and to bold a few interesting substrings (sizes, percentages, shard ids) in INFO messages.
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
     # ANSI color codes
@@ -43,6 +55,8 @@ class ColoredFormatter(logging.Formatter):
     }
     RESET = '\033[0m'
     BOLD = '\033[1m'
+    # [AI] Called by the logging machinery once per log record. Note: this mutates record.levelname in place
+    # [AI] (the colored string replaces the plain name) before the base class builds the final line.
     def format(self, record):
         # Add color to the level name
         levelname = record.levelname
@@ -53,10 +67,15 @@ class ColoredFormatter(logging.Formatter):
         # Add color to specific parts of the message
         if levelname == 'INFO':
             # Highlight numbers and percentages
+            # [AI] In the regex, group 1 captures e.g. '12.5 GB' / '80%' / '3 docs'; the replacement (\1)
+            # [AI] re-emits it wrapped in bold escape codes. (rf-string: the f-part fills in the codes, the
+            # [AI] r-part keeps '\1' as a backreference.)
             message = re.sub(r'(\d+\.?\d*\s*(?:GB|MB|%|docs))', rf'{self.BOLD}\1{self.RESET}', message)
             message = re.sub(r'(Shard \d+)', rf'{self.COLORS["INFO"]}{self.BOLD}\1{self.RESET}', message)
         return message
 
+# [AI] INTENT: install one colored console handler on the root logger, so every module's `logging.getLogger(...)`
+# [AI] inherits it and prints timestamped, colored INFO-level messages.
 def setup_default_logging():
     handler = logging.StreamHandler()
     handler.setFormatter(ColoredFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
@@ -65,9 +84,12 @@ def setup_default_logging():
         handlers=[handler]
     )
 
+# [AI] Runs at import time, so merely importing nanochat.common configures logging for the process.
 setup_default_logging()
 logger = logging.getLogger(__name__)
 
+# [AI] INTENT: single place that decides where nanochat stores everything it generates (downloaded data shards,
+# [AI] tokenizer, checkpoints, eval bundles). Defaults to ~/.cache/nanochat; override with NANOCHAT_BASE_DIR.
 def get_base_dir():
     # co-locate nanochat intermediates with other cached data in ~/.cache (by default)
     if os.environ.get("NANOCHAT_BASE_DIR"):
@@ -79,6 +101,11 @@ def get_base_dir():
     os.makedirs(nanochat_dir, exist_ok=True)
     return nanochat_dir
 
+# [AI] CONCEPT (multi-process safety): under torchrun, every rank runs the same script, so all N processes would
+# [AI] try to download the same file simultaneously. A FileLock (an OS-level lock tied to a .lock file) lets
+# [AI] exactly one process download while the others wait; afterwards the others see the file exists and skip the
+# [AI] work. This is 'double-checked locking': check cheaply without the lock, then re-check once the lock is
+# [AI] held.
 def download_file_with_lock(url, filename, postprocess_fn=None):
     """
     Downloads a file from a URL to a local path in the base directory.
@@ -102,6 +129,8 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
         # Download the content as bytes
         print(f"Downloading {url}...")
         with urllib.request.urlopen(url) as response:
+            # [AI] Reads the entire body into memory at once -- fine for small files, but not intended for
+            # [AI] multi-GB downloads.
             content = response.read() # bytes
 
         # Write to local file
@@ -115,6 +144,9 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
 
     return file_path
 
+# [AI] CONCEPT (DDP ranks): torchrun launches one process per GPU and gives each a RANK env var (0..world_size-1).
+# [AI] Printing from every rank would repeat each message N times, so only rank 0 prints. Without torchrun the
+# [AI] env var is absent and we default to rank 0 (i.e. single-process runs print normally).
 def print0(s="",**kwargs):
     ddp_rank = int(os.environ.get('RANK', 0))
     if ddp_rank == 0:
@@ -134,6 +166,9 @@ def print_banner():
     """
     print0(banner)
 
+# [AI] CONCEPT (Distributed Data Parallel): torchrun communicates the job layout via environment variables:
+# [AI]   RANK = global process id, LOCAL_RANK = GPU index on this machine, WORLD_SIZE = total number of processes.
+# [AI] If all three exist we were launched in distributed mode.
 def is_ddp_requested() -> bool:
     """
     True if launched by torchrun (env present), even before init.
@@ -141,6 +176,7 @@ def is_ddp_requested() -> bool:
     """
     return all(k in os.environ for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
 
+# [AI] Distinct from is_ddp_requested: this is True only after dist.init_process_group() has actually run.
 def is_ddp_initialized() -> bool:
     """
     True if torch.distributed is available and the process group is initialized.
@@ -148,6 +184,9 @@ def is_ddp_initialized() -> bool:
     """
     return dist.is_available() and dist.is_initialized()
 
+# [AI] Returns (is_ddp, rank, local_rank, world_size). In the non-distributed case this degenerates to
+# [AI] (False, 0, 0, 1): one process, rank 0, world size 1, so the same code path works for both modes.
+# [AI] Data loaders use rank/world_size to decide which slice of the data each process reads.
 def get_dist_info():
     if is_ddp_requested():
         # We rely on torchrun's env to decide if we SHOULD init.
@@ -160,6 +199,8 @@ def get_dist_info():
     else:
         return False, 0, 0, 1
 
+# [AI] INTENT: choose the best available accelerator. CUDA = NVIDIA GPU, MPS = Apple-silicon GPU (Metal),
+# [AI] CPU = fallback (slow but always works).
 def autodetect_device_type():
     # prefer to use CUDA if available, otherwise use MPS, otherwise fallback on CPU
     if torch.cuda.is_available():
@@ -171,6 +212,9 @@ def autodetect_device_type():
     print0(f"Autodetected device type: {device_type}")
     return device_type
 
+# [AI] INTENT: one-stop setup every script calls at startup: seeds, matmul precision, and (if launched via
+# [AI] torchrun on CUDA) the distributed process group. Returns the info needed to partition work across ranks
+# [AI] plus the torch.device this process should put its tensors on.
 def compute_init(device_type="cuda"): # cuda|cpu|mps
     """Basic initialization that we keep doing over and over, so make common."""
 
@@ -183,6 +227,7 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
     # Reproducibility
     # Note that we set the global seeds here, but most of the code uses explicit rng objects.
     # The only place where global rng might be used is nn.Module initialization of the model weights.
+    # [AI] Seed the global CPU RNG (and CUDA RNG below) so model weight init etc. is repeatable across runs.
     torch.manual_seed(42)
     if device_type == "cuda":
         torch.cuda.manual_seed(42)
@@ -191,13 +236,22 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
 
     # Precision
     if device_type == "cuda":
+        # [AI] 'high' lets fp32 matmuls use TF32 tensor cores on Ampere+ GPUs: ~10-bit mantissa instead of 23 for
+        # [AI] the multiply, with fp32 accumulation. Faster, with a small precision loss; only affects remaining
+        # [AI] fp32 matmuls.
         torch.set_float32_matmul_precision("high") # uses tf32 instead of fp32 for matmuls, see https://docs.pytorch.org/docs/stable/generated/torch.set_float32_matmul_precision.html
 
     # Distributed setup: Distributed Data Parallel (DDP), optional, and requires CUDA
+    # [AI] Note: this local variable shadows the module-level function is_ddp_requested(); harmless here since the
+    # [AI] function is not called again inside compute_init.
     is_ddp_requested, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     if is_ddp_requested and device_type == "cuda":
+        # [AI] Each process drives exactly one GPU: rank i on a node uses GPU i (LOCAL_RANK).
         device = torch.device("cuda", ddp_local_rank)
         torch.cuda.set_device(device)  # make "cuda" default to this device
+        # [AI] NCCL is NVIDIA's GPU collective-communication library (all-reduce, broadcast, ...). Passing
+        # [AI] device_id binds this process group to the GPU. The barrier makes every rank wait until all ranks
+        # [AI] have reached this point.
         dist.init_process_group(backend="nccl", device_id=device)
         dist.barrier()
     else:
@@ -208,11 +262,14 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
 
     return is_ddp_requested, ddp_rank, ddp_local_rank, ddp_world_size, device
 
+# [AI] Tear down the NCCL process group so the process exits cleanly (no-op if DDP was never initialized).
 def compute_cleanup():
     """Companion function to compute_init, to clean things up before script exit"""
     if is_ddp_initialized():
         dist.destroy_process_group()
 
+# [AI] Null-object pattern: scripts call wandb.log(...)/wandb.finish() unconditionally; when logging is disabled
+# [AI] (or on non-zero ranks) they get this stand-in whose methods do nothing, avoiding `if wandb:` everywhere.
 class DummyWandb:
     """Useful if we wish to not use wandb but have all the same signatures"""
     def __init__(self):
@@ -225,10 +282,16 @@ class DummyWandb:
 # hardcoded BF16 peak flops for various GPUs
 # inspired by torchtitan: https://github.com/pytorch/torchtitan/blob/main/torchtitan/tools/utils.py
 # and PR: https://github.com/karpathy/nanochat/pull/147
+# [AI] CONCEPT (MFU, Model FLOPs Utilization): MFU = achieved FLOPs/sec divided by the GPU's theoretical peak
+# [AI] FLOPs/sec; it tells you how efficiently training uses the hardware. This function looks up that peak
+# [AI] (bf16 tensor-core throughput, in FLOPs/sec) from the GPU's name string. Values are hardcoded from vendor
+# [AI] spec sheets and are approximate, not measured.
 def get_peak_flops(device_name: str) -> float:
     name = device_name.lower()
 
     # Table order matters: more specific patterns first.
+    # [AI] Each entry is (list of substrings that must ALL appear in the lowercase device name, peak FLOPs/sec).
+    # [AI] First match wins, so e.g. ["h100", "nvl"] must come before the generic ["h100"].
     _PEAK_FLOPS_TABLE = (
         # NVIDIA Blackwell
         (["gb200"], 2.5e15),
@@ -266,6 +329,7 @@ def get_peak_flops(device_name: str) -> float:
         (["4090"], 165.2e12),
         (["3090"], 71e12),
     )
+    # [AI] Linear scan; the table is tiny and this runs only a few times per process.
     for patterns, flops in _PEAK_FLOPS_TABLE:
         if all(p in name for p in patterns):
             return flops
@@ -276,14 +340,20 @@ def get_peak_flops(device_name: str) -> float:
 
     # Unknown GPU - return inf so MFU shows as 0% rather than a wrong guess
     logger.warning(f"Peak flops undefined for: {device_name}, MFU will show as 0%")
+    # [AI] inf as peak means MFU = achieved/inf = 0, a visibly 'unknown' value rather than a misleading number.
     return float('inf')
 
+# [AI] CONCEPT (memory-bound inference): generating one token at a time (decode) has to stream essentially all
+# [AI] model weights (plus the KV cache) from GPU memory for every step, so speed is limited by memory bandwidth
+# [AI] rather than FLOPs. MBU (Model Bandwidth Utilization) = achieved bytes/sec / peak bandwidth; this function
+# [AI] supplies the denominator from the device name, using approximate spec-sheet values.
 def get_peak_bandwidth(device_name: str) -> float:
     """Peak HBM/GDDR memory bandwidth in bytes/sec. The decode phase of inference
     is memory-bandwidth-bound, so this is the roofline for tokens/sec (see MBU)."""
     name = device_name.lower()
 
     # Table order matters: more specific patterns first.
+    # [AI] Same matching scheme as the FLOPs table above: all substrings must match; most specific entries first.
     _PEAK_BANDWIDTH_TABLE = (
         # NVIDIA Blackwell (HBM3e)
         (["gb200"], 8.0e12),

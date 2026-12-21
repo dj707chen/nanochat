@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Functions for evaluating the CORE metric, as described in the DCLM paper.
 https://arxiv.org/abs/2406.11794
@@ -7,6 +8,16 @@ TODOs:
 """
 import random
 
+# [AI] OVERVIEW (CORE benchmark): CORE (from the DCLM paper) is a suite of ~20 small tasks used to score a base
+# [AI] (pretrained, not chat-tuned) language model. No weights are updated: each task is posed as TEXT the model
+# [AI] must continue, optionally preceded by a few solved examples ('few-shot' / in-context learning, where the
+# [AI] model infers the task purely from the prompt). Three task types are supported:
+# [AI]   - multiple_choice: same question, different answer choices; pick the choice the model finds most likely.
+# [AI]   - schema (Winograd-style): different contexts, same ending; pick the context that best explains the
+# [AI]     ending.
+# [AI]   - language_modeling: the model must reproduce a held-out continuation exactly (greedy decoding). 'Most
+# [AI]     likely' is measured by average per-token cross-entropy loss over just the answer tokens. Jinja2 is
+# [AI]     used only as a convenient string templating engine to build the prompts.
 from jinja2 import Template
 import torch
 import torch.distributed as dist
@@ -14,8 +25,13 @@ import torch.distributed as dist
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
 
+# [AI] Builds one full prompt PER answer choice: [few-shot solved examples] + question + delimiter + choice.
+# [AI] All prompts share the same prefix and differ only in the final choice text; the model's loss on that
+# [AI] differing part is the score for the choice. Returns list[str] (one per choice).
 def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a multiple choice question"""
+    # [AI] Jinja2 template: `{% for %}` loops over few-shot examples, printing each one's question and its CORRECT
+    # [AI] choice (example.choices[example.gold]); `{%-`/`-%}` strip surrounding whitespace.
     template_str = """
 {%- for example in fewshot_examples -%}
 {{ example.query }}{{ continuation_delimiter }}{{ example.choices[example.gold] }}
@@ -33,6 +49,8 @@ def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
     return prompts
 
 
+# [AI] Schema tasks (Winograd-like): the candidates are alternative CONTEXTS that precede an identical
+# [AI] continuation. One prompt per context option; the continuation text is the same in every prompt.
 def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a schema question"""
     template_str = """
@@ -53,6 +71,8 @@ def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
     return prompts
 
 
+# [AI] Language-modeling tasks: returns two prompts that differ only in whether the true continuation is appended.
+# [AI] The first marks the boundary (where the continuation starts in token space); the second is the one scored.
 def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     """
     Render complete prompt for a language modeling task.
@@ -83,14 +103,19 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     return [prompt_without, prompt_with]
 
 
+# [AI] Used to locate, in TOKEN space, where the shared part of the prompts ends: a common prefix (multiple choice:
+# [AI] same question, different ending) or common suffix (schema: different context, same ending).
+# [AI] Returns how many leading (or trailing) tokens are identical across ALL sequences.
 def find_common_length(token_sequences, direction='left'):
     """
     Find the length of the common prefix or suffix across token sequences
     - direction: 'left' for prefix, 'right' for suffix
     """
+    # [AI] Can't share more than the shortest sequence's length.
     min_len = min(len(seq) for seq in token_sequences)
     indices = {
         'left': range(min_len),
+        # [AI] Negative indices -1, -2, ... walk backward from the end of each sequence.
         'right': range(-1, -min_len-1, -1)
     }[direction]
     # Find the first position where the token sequences differ
@@ -101,15 +126,21 @@ def find_common_length(token_sequences, direction='left'):
     return min_len
 
 
+# [AI] Batching: variable-length token lists -> one rectangular (bsz, seq_len) int64 tensor, padded on the RIGHT.
+# [AI] Because the model is causal (a position only sees earlier tokens), right padding doesn't affect the logits
+# [AI] at real positions, and padded positions are never scored (indices stop at each sequence's true end).
 def stack_sequences(tokens, pad_token_id):
     """Stack up a list of token sequences, pad to longest on the right"""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
+    # [AI] Pre-fill with the pad id, then overwrite the real tokens row by row.
     input_ids = torch.full((bsz, seq_len), pad_token_id, dtype=torch.long)
     for i, x in enumerate(tokens):
         input_ids[i, :len(x)] = torch.tensor(x, dtype=torch.long)
     return input_ids
 
 
+# [AI] Tokenize all choice prompts (each prefixed with BOS). Since they share the same question text, the common
+# [AI] token prefix is the context; everything after it is the answer span [start, end) for each choice.
 def batch_sequences_mc(tokenizer, prompts):
     # In multiple choice, contexts are the same but the continuation is different (common prefix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
@@ -120,6 +151,9 @@ def batch_sequences_mc(tokenizer, prompts):
     return tokens, start_indices, end_indices
 
 
+# [AI] Same but mirrored: the continuation is the shared suffix, and the span to score for each option is the
+# [AI] shared-suffix region [end - suffix_length, end). We compare how likely the same ending is under each
+# [AI] context.
 def batch_sequences_schema(tokenizer, prompts):
     # In schema tasks, contexts vary but continuation is the same (common suffix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
@@ -130,6 +164,8 @@ def batch_sequences_schema(tokenizer, prompts):
     return tokens, start_indices, end_indices
 
 
+# [AI] Token-level boundary for the LM task: the 'without' prompt is a prefix of the 'with' prompt, so the
+# [AI] continuation to predict is tokens_with[start_idx:end_idx]. Only one sequence (batch of 1) is needed.
 def batch_sequences_lm(tokenizer, prompts):
     # In LM tasks, we have two prompts: without and with continuation
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
@@ -141,30 +177,45 @@ def batch_sequences_lm(tokenizer, prompts):
     return [tokens_with], [start_idx], [end_idx]
 
 
+# [AI] Evaluation only: no gradients/autograd graph needed (saves memory and time).
 @torch.no_grad()
+# [AI] Runs the model over (B, T) token ids and returns the per-position cross-entropy loss (B, T) plus the
+# [AI] argmax token the model predicts at each position. 'Loss at position t' = how surprised the model is by
+# [AI] token t+1 given tokens <= t.
 def forward_model(model, input_ids):
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
     """
     batch_size, seq_len = input_ids.size()
+    # [AI] Without targets the model returns logits of shape (B, T, vocab_size).
     outputs = model(input_ids)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
+    # [AI] roll(-1) shifts left: target_ids[:, t] = input_ids[:, t+1] (the next token); the first token wraps to
+    # [AI] the end.
     target_ids = torch.roll(input_ids, shifts=-1, dims=1)
     # Calculate cross entropy at all positions
+    # [AI] Flatten (B, T, V) -> (B*T, V) for cross_entropy; reduction='none' keeps one loss per position.
     losses = torch.nn.functional.cross_entropy(
         outputs.view(batch_size * seq_len, -1),
         target_ids.view(batch_size * seq_len),
         reduction='none'
     ).view(batch_size, seq_len)
     # Set the last column to be nan because there is no autoregressive loss there
+    # [AI] The wrapped-around last column is meaningless (no real next token), so mark it NaN rather than let it
+    # [AI] leak.
     losses[:, -1] = float('nan')
     # Get the argmax predictions at each position
+    # [AI] Greedy prediction: highest-logit token at each position (used by the language_modeling task).
     predictions = outputs.argmax(dim=-1)
     return losses, predictions
 
 
 @torch.no_grad()
+# [AI] Score ONE benchmark item. Steps: sample few-shot examples -> render prompts -> tokenize and locate answer
+# [AI] spans -> (truncate to model context) -> batch + pad -> forward -> compare. Returns True if the model is
+# [AI] right. Note each call runs a tiny batch (one row per answer choice), so GPU utilization is low; throughput
+# [AI] comes from spreading examples across ranks in evaluate_task.
 def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     """Evaluate a single example, return True if correct, False otherwise"""
     item = data[idx]
@@ -175,6 +226,8 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     # Sample few-shot examples (excluding current item)
     fewshot_examples = []
     if num_fewshot > 0:
+        # [AI] Per-example seeded RNG => the same few-shot examples are chosen every run/rank, making scores
+        # [AI] reproducible.
         rng = random.Random(1234 + idx)
         available_indices = [i for i in range(len(data)) if i != idx]
         fewshot_indices = rng.sample(available_indices, num_fewshot)
@@ -195,6 +248,9 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 
     # Some models can't forward sequences beyond a certain length (e.g. GPT-2)
     # In these cases, we have to truncate sequences to max length and adjust the indices
+    # [AI] If the model has a context limit, keep only the LAST max_tokens tokens (the end holds the answer).
+    # [AI] Cropping from the left shifts positions, so the answer-span indices are shifted down by the number of
+    # [AI] removed tokens.
     if hasattr(model, 'max_seq_len') and model.max_seq_len is not None:
         max_tokens = model.max_seq_len
         new_tokens, new_start_idxs, new_end_idxs = [], [], []
@@ -213,11 +269,13 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         tokens, start_idxs, end_idxs = new_tokens, new_start_idxs, new_end_idxs
 
     # Stack up all the sequences into a batch
+    # [AI] Any id works as padding since padded positions are never scored; BOS is convenient.
     pad_token_id = tokenizer.get_bos_token_id() # use BOS as pad token is ok
     input_ids = stack_sequences(tokens, pad_token_id)
     input_ids = input_ids.to(device)
 
     # Forward the model, get the autoregressive loss and argmax prediction at each token
+    # [AI] One forward pass over all candidate sequences at once.
     losses, predictions = forward_model(model, input_ids)
 
     # See if the losses/predictions come out correctly
@@ -226,11 +284,18 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         si = start_idxs[0]
         ei = end_idxs[0]
         # predictions[i] predict input_ids[i+1] autoregressively
+        # [AI] Off-by-one: the prediction made AT position i is for token i+1, so to check tokens [si, ei) we
+        # [AI] read the predictions from positions [si-1, ei-1). The task counts as correct only if ALL
+        # [AI] continuation tokens match.
         predicted_tokens = predictions[0, si-1:ei-1]
         actual_tokens = input_ids[0, si:ei]
         is_correct = torch.all(predicted_tokens == actual_tokens).item()
     elif task_type in ['multiple_choice', 'schema']:
         # For MC/schema: find the option with lowest average loss
+        # [AI] Score of each choice = mean cross-entropy over its answer tokens only (same si-1:ei-1 shift as
+        # [AI] above); the lowest loss = the choice the model considers most probable. Averaging over tokens
+        # [AI] (instead of summing) avoids systematically favoring shorter answers. Result is compared to the
+        # [AI] labeled gold index.
         mean_losses = [losses[i, si-1:ei-1].mean().item()
                         for i, (si, ei) in enumerate(zip(start_idxs, end_idxs))]
         pred_idx = mean_losses.index(min(mean_losses))
@@ -241,6 +306,9 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     return is_correct
 
 
+# [AI] CONCEPT (data-parallel evaluation): with torchrun, rank r evaluates examples r, r+W, r+2W, ... of the
+# [AI] dataset (a strided split), then an all_reduce(SUM) combines the 0/1 results so every rank ends up with the
+# [AI] full correctness vector. Returns accuracy (fraction correct) for the task.
 def evaluate_task(model, tokenizer, data, device, task_meta):
     """
     This function is responsible for evaluating one task across many examples.
@@ -248,6 +316,8 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
+    # [AI] One slot per example; each rank fills in only its own examples, leaving 0 elsewhere, so a SUM merges
+    # [AI] them.
     correct = torch.zeros(len(data), dtype=torch.float32, device=device)
     # stride the examples to each rank
     for idx in range(rank, len(data), world_size):
@@ -255,6 +325,7 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
         correct[idx] = float(is_correct)
     # sync results across all the processes if running distributed
     if world_size > 1:
+        # [AI] Wait until every rank has finished its share before reducing.
         dist.barrier()
         dist.all_reduce(correct, op=dist.ReduceOp.SUM)
     # compute the mean

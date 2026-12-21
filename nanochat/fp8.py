@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """Minimal FP8 training for nanochat — tensorwise dynamic scaling only.
 
 Drop-in replacement for torchao's Float8Linear (~2000 lines) with ~150 lines.
@@ -69,15 +70,22 @@ subtly different floating-point rounding paths under torch.compile, since Induct
 generates a different graph. Numerics are bitwise identical in eager mode.
 """
 
+# [AI] NEWCOMER NOTE: ~all of a Transformer's FLOPs are matrix multiplications inside nn.Linear layers. Modern
+# [AI] GPUs (e.g. H100) have tensor cores that run matmuls on 8-bit floats (FP8) at roughly twice the throughput
+# [AI] of 16-bit (bf16), and 8-bit operands also halve memory traffic. The catch: FP8 has a tiny numeric range and
+# [AI] very few mantissa bits, so each tensor must first be *scaled* into that range ("quantization"), and the
+# [AI] result scaled back afterwards. Everything in this file is machinery for doing that around each Linear.
 import torch
 import torch.nn as nn
 
+# [AI] COMPUTE_DTYPE: the activation/compute dtype used by the model (typically bf16), see nanochat/common.py.
 from nanochat.common import COMPUTE_DTYPE
 
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
 
 
+# [AI] no_grad: quantization is a helper inside a hand-written autograd Function, so autograd must not track it.
 @torch.no_grad()
 def _to_fp8(x, fp8_dtype):
     """Dynamically quantize a tensor to FP8 using tensorwise scaling.
@@ -88,21 +96,29 @@ def _to_fp8(x, fp8_dtype):
 
     Returns (fp8_data, inverse_scale) for use with torch._scaled_mm.
     """
+    # [AI] Largest representable magnitude: 448 for float8_e4m3fn, 57344 for float8_e5m2.
     fp8_max = torch.finfo(fp8_dtype).max
     # Compute the max absolute value across the entire tensor
+    # [AI] "amax" = absolute max. Result is a 0-D tensor that stays on the GPU (no .item(), so no host-device
+    # [AI] sync). It costs one extra full read of x ("dynamic" scaling recomputes it on every call).
     amax = x.float().abs().max()
     # Scale maps [0, amax] -> [0, fp8_max]. Use float64 for the division to
     # ensure consistent numerics between torch.compile and eager mode.
     # (torchao does the same upcast — without it, compile/eager can diverge)
+    # [AI] E.g. if amax = 3.0 and fp8_max = 448, scale ~ 149: the largest value maps to 448 and nothing overflows.
+    # [AI] clamp(min=EPS) makes an all-zero tensor give a huge-but-finite scale rather than inf/NaN.
     scale = fp8_max / amax.double().clamp(min=EPS)
     scale = scale.float()
     # Quantize: scale into FP8 range, saturate (clamp prevents overflow when
     # casting — PyTorch's default is to wrap, not saturate), then cast to FP8
+    # [AI] (Mathematically |x*scale| <= fp8_max already; the clamp protects against rounding at the boundary.)
     x_scaled = x.float() * scale
     x_clamped = x_scaled.clamp(-fp8_max, fp8_max)
+    # [AI] This cast rounds to the nearest FP8 value: the lossy step (only 2-3 mantissa bits survive).
     x_fp8 = x_clamped.to(fp8_dtype)
     # _scaled_mm expects the *inverse* of our scale (it multiplies by this to
     # convert FP8 values back to the original range during the matmul)
+    # [AI] Real value ~= fp8_value * inv_scale. Returned as a 0-D fp32 GPU tensor, which is what _scaled_mm wants.
     inv_scale = scale.reciprocal()
     return x_fp8, inv_scale
 
@@ -115,6 +131,8 @@ def _to_col_major(x):
     -> transpose back. The result has the same logical shape but column-major
     strides, e.g. a [M, N] tensor gets strides (1, M) instead of (N, 1).
     """
+    # [AI] Costs one full copy of x (a memory-bound pass), so avoid it when a transpose view already has the
+    # [AI] right layout (as for weight_fp8.t() in the forward pass).
     return x.t().contiguous().t()
 
 
@@ -122,6 +140,8 @@ def _to_col_major(x):
 # dynamo won't try to decompose it into smaller ops. See the module docstring
 # for how this differs from torchao's tensor subclass approach.
 @torch._dynamo.allow_in_graph
+# [AI] CONCEPT: a torch.autograd.Function lets us define the forward computation AND its backward (gradient)
+# [AI] computation by hand. Here both directions use FP8 matmuls instead of the default bf16 ones.
 class _Float8Matmul(torch.autograd.Function):
     """Custom autograd for the three FP8 GEMMs of a Linear layer.
 
@@ -131,9 +151,13 @@ class _Float8Matmul(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input_2d, weight):
+        # [AI] input_2d: [B, K] activations (B = batch*sequence tokens, K = in_features); weight: [N, K] (N = out).
         # Quantize both operands to e4m3 (higher precision format)
         input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
         weight_fp8, weight_inv = _to_fp8(weight, torch.float8_e4m3fn)
+        # [AI] Save the *FP8* copies (1 byte/element) rather than the original 16/32-bit tensors for backward: less
+        # [AI] activation memory held until backward, and no need to re-quantize. The backward matmuls therefore
+        # [AI] reuse the same quantized input/weight values that the forward used.
         ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
 
         # output = input @ weight.T
@@ -143,8 +167,11 @@ class _Float8Matmul(torch.autograd.Function):
         output = torch._scaled_mm(
             input_fp8,
             weight_fp8.t(),
+            # [AI] scale_a/scale_b: inverse scales that undo the quantization; the kernel applies them to the
+            # [AI] fp32 accumulator, so the output is already back in the original numeric range.
             scale_a=input_inv,
             scale_b=weight_inv,
+            # [AI] Output is written directly in bf16 (the input's dtype), not FP8.
             out_dtype=input_2d.dtype,
             # use_fast_accum=True accumulates the dot products in lower precision.
             # Slightly less accurate but measurably faster. Standard practice for
@@ -155,6 +182,8 @@ class _Float8Matmul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        # [AI] grad_output: [B, N], the gradient of the loss w.r.t. the layer output (dL/dY).
+        # [AI] Backprop through Y = X @ W^T needs two matmuls: dL/dX = dL/dY @ W and dL/dW = dL/dY^T @ X.
         in_fp8, in_inv, w_fp8, w_inv = ctx.saved_tensors
 
         # === GEMM 1: grad_input = grad_output @ weight ===
@@ -170,6 +199,7 @@ class _Float8Matmul(torch.autograd.Function):
             scale_a=go_inv,
             scale_b=w_inv,
             out_dtype=grad_output.dtype,
+            # [AI] Precise accumulation in backward: gradient errors accumulate into the weights over training.
             use_fast_accum=False,
         )
 
@@ -178,6 +208,8 @@ class _Float8Matmul(torch.autograd.Function):
         # go_fp8 is [B, N] contiguous, we need go.T = [N, B] as first arg.
         # Transposing gives column-major, but first arg needs row-major,
         # so we must call .contiguous() to physically rearrange the memory.
+        # [AI] (go_fp8, go_inv are reused from GEMM 1: grad_output is quantized only once, though this transposed
+        # [AI] copy costs an extra memory pass. Scales are per-tensor so transposing doesn't change them.)
         go_T = go_fp8.t().contiguous()  # [N, B] row-major
         in_col = _to_col_major(in_fp8)    # [B, K] column-major
         grad_weight = torch._scaled_mm(
@@ -189,9 +221,12 @@ class _Float8Matmul(torch.autograd.Function):
             use_fast_accum=False,
         )
 
+        # [AI] One gradient per forward argument (input_2d, weight), in the same order.
         return grad_input, grad_weight
 
 
+# [AI] Subclassing nn.Linear keeps parameter names/shapes/state_dict identical, so checkpoints stay compatible
+# [AI] and the optimizer sees the same fp32/bf16 master weights; only the matmuls change precision.
 class Float8Linear(nn.Linear):
     """Drop-in nn.Linear replacement that does FP8 compute.
 
@@ -204,10 +239,14 @@ class Float8Linear(nn.Linear):
         # reduced precision input, and we no longer rely on autocast to do this.
         input = input.to(COMPUTE_DTYPE)
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
+        # [AI] e.g. (batch, seq, K) -> (batch*seq, K): a Linear acts independently on every token, so merging
+        # [AI] batch and sequence dims into one "rows" dim is equivalent (reshape is a view for contiguous input).
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
         output = _Float8Matmul.apply(input_2d, self.weight)
+        # [AI] Restore (batch, seq, ..., N).
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
+        # [AI] Bias is added outside the FP8 matmul, in higher precision.
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)
         return output
@@ -222,6 +261,8 @@ class Float8Linear(nn.Linear):
         """
         with torch.device("meta"):
             new_mod = cls(mod.in_features, mod.out_features, bias=False)
+        # [AI] Re-pointing .weight/.bias at the same Parameter objects (rather than copying) means any existing
+        # [AI] references (optimizer param lists, initialised weights, device placement) stay valid.
         new_mod.weight = mod.weight
         new_mod.bias = mod.bias
         return new_mod
@@ -232,6 +273,8 @@ class Float8LinearConfig:
 
     @staticmethod
     def from_recipe_name(recipe_name):
+        # [AI] "Recipe" = torchao's name for a scaling strategy: tensorwise (one scale per tensor, used here),
+        # [AI] rowwise (one scale per row, more accurate but slower), etc.
         if recipe_name != "tensorwise":
             raise ValueError(
                 f"Only 'tensorwise' recipe is supported, got '{recipe_name}'. "
@@ -254,10 +297,14 @@ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
             are converted. Common use: skip layers with dims not divisible by 16
             (hardware requirement for FP8 matmuls on H100).
     """
+    # [AI] Recursive helper; `fqn` is the fully-qualified name (e.g. "transformer.h.0.attn.c_q") passed to the
+    # [AI] user's filter so it can select layers by name or by shape.
     def _convert(mod, prefix=""):
         for name, child in mod.named_children():
             fqn = f"{prefix}.{name}" if prefix else name
             _convert(child, fqn)
+            # [AI] The Float8Linear check (a subclass of nn.Linear) makes the conversion idempotent.
+            # [AI] setattr replaces the child module inside its parent, in place.
             if isinstance(child, nn.Linear) and not isinstance(child, Float8Linear):
                 if module_filter_fn is None or module_filter_fn(child, fqn):
                     setattr(mod, name, Float8Linear.from_float(child))

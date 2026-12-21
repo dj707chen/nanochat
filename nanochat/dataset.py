@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 The base/pretraining dataset is a set of parquet files.
 This file contains utilities for:
@@ -19,16 +20,24 @@ from nanochat.common import get_base_dir
 # -----------------------------------------------------------------------------
 # The specifics of the current pretraining dataset
 
+# [AI] CONCEPT (sharded parquet dataset): the pretraining corpus is far too big for one file, so it is split into
+# [AI] numbered 'shards'. Each shard is a Parquet file (a compressed, columnar on-disk table format) holding a
+# [AI] `text` column with one raw document per row. Shards are downloaded on demand and cached under DATA_DIR.
 # The URL on the internet where the data is hosted and downloaded from on demand
 BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main"
+# [AI] Highest shard index. The last shard is reserved as the validation split; all others are training.
 MAX_SHARD = 6542 # the last datashard is shard_06542.parquet
+# [AI] Zero-padded to 5 digits (shard_00000 ... shard_06542) so lexicographic sort == numeric order.
 index_to_filename = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
 base_dir = get_base_dir()
+# [AI] Local cache directory for the shards, inside the nanochat base dir (see common.get_base_dir).
 DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
 
 # -----------------------------------------------------------------------------
 # These functions are useful utilities to other modules, can/should be imported
 
+# [AI] INTENT: return the sorted absolute paths of all shard files on disk. Sorting matters: callers assume the
+# [AI] LAST file in the list is the validation shard (see parquets_iter_batched / dataloader).
 def list_parquet_files(data_dir=None, warn_on_legacy=False):
     """ Looks into a data dir and returns full paths to all parquet files. """
     data_dir = DATA_DIR if data_dir is None else data_dir
@@ -57,6 +66,7 @@ def list_parquet_files(data_dir=None, warn_on_legacy=False):
         # attempt a fallback to the legacy data directory
         data_dir = os.path.join(base_dir, "base_data")
 
+    # [AI] '.tmp' files are partially-downloaded shards (see download_single_file), so they must be ignored.
     parquet_files = sorted([
         f for f in os.listdir(data_dir)
         if f.endswith('.parquet') and not f.endswith('.tmp')
@@ -64,6 +74,10 @@ def list_parquet_files(data_dir=None, warn_on_legacy=False):
     parquet_paths = [os.path.join(data_dir, f) for f in parquet_files]
     return parquet_paths
 
+# [AI] CONCEPT (row groups): a Parquet file is internally divided into 'row groups' (chunks of rows) that can be
+# [AI] read independently. Reading one row group at a time bounds memory use (we never load a whole shard) and
+# [AI] gives a natural unit for splitting work across DDP ranks: rank r takes row groups r, r+W, r+2W, ...
+# [AI] (start=rank, step=world_size), so ranks see disjoint documents without any communication.
 def parquets_iter_batched(split, start=0, step=1):
     """
     Iterate through the dataset, in batches of underlying row_groups for efficiency.
@@ -72,15 +86,20 @@ def parquets_iter_batched(split, start=0, step=1):
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
     parquet_paths = list_parquet_files()
+    # [AI] Train = every shard except the last; val = only the last shard (a fixed held-out set).
     parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
     for filepath in parquet_paths:
         pf = pq.ParquetFile(filepath)
         for rg_idx in range(start, pf.num_row_groups, step):
+            # [AI] Reads (and decompresses) just this row group from disk; this is the I/O step of the pipeline.
             rg = pf.read_row_group(rg_idx)
+            # [AI] Arrow column -> plain Python list[str] of raw documents, ready for the tokenizer.
             texts = rg.column('text').to_pylist()
             yield texts
 
 # -----------------------------------------------------------------------------
+# [AI] INTENT: robustly fetch one shard over HTTP. Safe to call repeatedly (skips existing files) and to run in
+# [AI] parallel from several worker processes (each call handles a different shard index).
 def download_single_file(index):
     """ Downloads a single file index, with some backoff """
 
@@ -99,15 +118,22 @@ def download_single_file(index):
     max_attempts = 5
     for attempt in range(1, max_attempts + 1):
         try:
+            # [AI] stream=True: don't load the whole body into memory; we iterate over it in chunks below.
+            # [AI] timeout=30 s stops a stalled connection from hanging forever.
             response = requests.get(url, stream=True, timeout=30)
             response.raise_for_status()
             # Write to temporary file first
+            # [AI] Download to a '.tmp' name first, then rename. A crash mid-download then leaves only a .tmp
+            # [AI] file, never a truncated file with the final name that would later be mistaken for a valid
+            # [AI] shard.
             temp_path = filepath + f".tmp"
             with open(temp_path, 'wb') as f:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
                     if chunk:
                         f.write(chunk)
             # Move temp file to final location
+            # [AI] Rename within one directory is atomic on POSIX filesystems: readers see either no file or a
+            # [AI] complete one.
             os.rename(temp_path, filepath)
             print(f"Successfully downloaded {filename}")
             return True
@@ -123,6 +149,8 @@ def download_single_file(index):
                         pass
             # Try a few times with exponential backoff: 2^attempt seconds
             if attempt < max_attempts:
+                # [AI] Waits 2, 4, 8, 16 s between the 5 attempts: gives transient network/server errors time to
+                # [AI] clear.
                 wait_time = 2 ** attempt
                 print(f"Waiting {wait_time} seconds before retry...")
                 time.sleep(wait_time)
@@ -133,6 +161,8 @@ def download_single_file(index):
     return False
 
 
+# [AI] Script entry point: `python -m nanochat.dataset -n <num_train_shards> [-w <workers>]` pre-downloads data
+# [AI] so that training doesn't have to wait on the network.
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Download pretraining dataset shards")
     parser.add_argument("-n", "--num-files", type=int, default=-1, help="Number of train shards to download (default: -1), -1 = disable")
@@ -152,6 +182,8 @@ if __name__ == "__main__":
     print(f"Downloading {len(ids_to_download)} shards using {args.num_workers} workers...")
     print(f"Target directory: {DATA_DIR}")
     print()
+    # [AI] Downloads are network/IO-bound, so several worker processes fetch different shards in parallel;
+    # [AI] pool.map blocks until all are done and returns a list of True/False success flags in input order.
     with Pool(processes=args.num_workers) as pool:
         results = pool.map(download_single_file, ids_to_download)
 

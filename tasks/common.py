@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Base class for all Tasks.
 A Task is basically a dataset of conversations, together with some
@@ -5,6 +6,16 @@ metadata and often also evaluation criteria.
 Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 """
 
+# [AI] OVERVIEW. A "Task" is a dataset of CONVERSATIONS plus (optionally) a way to grade a model's answer. All
+# [AI] tasks produce the same data structure, so the same training / evaluation code works for every dataset. A
+# [AI] conversation is a plain dict:
+# [AI]   {"messages": [{"role": "user", "content": ...}, {"role": "assistant", "content": ...}, ...], <extra keys>}
+# [AI]   - role is "system" (optional, first), "user" or "assistant"; user/assistant normally alternate.
+# [AI]   - content is usually a string, but may be a list of parts like {"type": "text" | "python" |
+# [AI]     "python_output", "text": ...} (used by GSM8K to represent calculator tool calls).
+# [AI]   - extra keys carry task-specific info for evaluation (e.g. "letters", "entry_point", "test").
+# [AI] Evaluation styles: 'categorical' (compare logits of the answer letters) vs 'generative' (sample text, then
+# [AI] grade).
 import os
 import json
 import random
@@ -18,12 +29,16 @@ from filelock import FileLock
 from nanochat.common import get_base_dir
 
 
+# [AI] Why this exists: it avoids depending on the HuggingFace `datasets` library. Data lives in an Arrow table
+# [AI] (a columnar in-memory format from pyarrow), and rows are converted to Python dicts only when requested.
 class HubDataset:
     """
     Minimal stand-in for a HuggingFace datasets Dataset: wraps a pyarrow
     Table and offers lazy row access and a seeded shuffle.
     """
 
+    # [AI] permutation: optional integer array that maps logical row i -> physical row permutation[i]. This
+    # [AI] implements shuffling WITHOUT copying or reordering the underlying table.
     def __init__(self, table, permutation=None):
         self.table = table
         self.permutation = permutation
@@ -31,17 +46,25 @@ class HubDataset:
     def __len__(self):
         return self.table.num_rows
 
+    # [AI] Returns a new HubDataset sharing the same table but with a seeded random order, so every run (and
+    # [AI] every distributed rank) sees the same deterministic ordering.
     def shuffle(self, seed):
         # matches datasets.Dataset.shuffle(seed=seed) exactly, row order comes out identical
         permutation = np.random.default_rng(seed).permutation(len(self))
         return HubDataset(self.table, permutation)
 
     def __getitem__(self, index):
+        # [AI] Translate the logical (possibly shuffled) index to the row number in the Arrow table.
         physical_index = index if self.permutation is None else int(self.permutation[index])
+        # [AI] Lazily materialize just this one row: for each column take the cell and convert it to a Python
+        # [AI] object.
         row = {column: self.table[column][physical_index].as_py() for column in self.table.column_names}
         return row
 
 
+# [AI] Downloads (once) and loads a dataset split from the HuggingFace Hub using only urllib + pyarrow. Layout on
+# [AI] disk: <base_dir>/task_data/<repo>/<subset>/<split>/{00000.parquet, ..., manifest.json}. Parquet is a
+# [AI] compressed columnar file format; each dataset has an auto-generated parquet export on the Hub.
 def load_hub_dataset(repo_id, subset="default", split="train"):
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
@@ -56,6 +79,9 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     manifest_path = os.path.join(shards_dir, "manifest.json")
     if not os.path.exists(manifest_path):
         os.makedirs(shards_dir, exist_ok=True)
+        # [AI] Under torchrun all ranks run this code at the same time; the file lock makes sure only ONE
+        # [AI] downloads while the others wait, and then they all find the finished manifest. Avoids duplicate
+        # [AI] downloads / corrupted files.
         with FileLock(manifest_path + ".lock"):
             # only a single rank acquires the lock and downloads, the others block
             # here and then skip the download because they recheck the manifest
@@ -77,16 +103,22 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     with open(manifest_path, "r") as f:
         filenames = json.load(f)
     shard_paths = [os.path.join(shards_dir, filename) for filename in filenames]
+    # [AI] Read every shard fully into memory (Arrow tables) and concatenate them into one table, so the whole
+    # [AI] split is held in RAM; row access afterwards is a cheap in-memory lookup.
     tables = [pq.read_table(path) for path in shard_paths]
     table = pa.concat_tables(tables)
     return HubDataset(table)
 
 
+# [AI] Interface of every task. Subclasses implement: eval_type, num_examples(), get_example(i) -> conversation,
+# [AI] and evaluate(conversation, response) -> correct/incorrect. The base class adds slicing (start/stop/step).
 class Task:
     """
     Base class of a Task. Allows for lightweight slicing of the underlying dataset.
     """
 
+    # [AI] Logical view over the dataset like Python's slice(start, stop, step): nothing is copied. Useful for
+    # [AI] e.g. holding out part of a dataset or evaluating only a subset.
     def __init__(self, start=0, stop=None, step=1):
         # allows a lightweight logical view over a dataset
         assert start >= 0, f"Start must be non-negative, got {start}"
@@ -96,6 +128,8 @@ class Task:
         self.stop = stop # could be None here
         self.step = step
 
+    # [AI] 'generative': the model must write its answer (grade the text, e.g. GSM8K, HumanEval). 'categorical':
+    # [AI] multiple choice, graded by which answer letter gets the highest logit (e.g. MMLU, ARC).
     @property
     def eval_type(self):
         # one of 'generative' | 'categorical'
@@ -107,6 +141,7 @@ class Task:
     def get_example(self, index):
         raise NotImplementedError
 
+    # [AI] Number of items in the sliced view = ceil((stop - start) / step), computed with integer arithmetic.
     def __len__(self):
         start = self.start
         stop = self.num_examples() if self.stop is None else self.stop
@@ -116,6 +151,8 @@ class Task:
         assert num >= 0, f"Negative number of examples???: {num}" # prevent footguns
         return num
 
+    # [AI] Map the logical index in the view to the underlying dataset index (start + index * step) and build the
+    # [AI] conversation lazily (get_example is called every time; nothing is cached).
     def __getitem__(self, index: int):
         assert isinstance(index, int), f"Index must be an integer, got {type(index)}"
         physical_index = self.start + index * self.step
@@ -126,6 +163,9 @@ class Task:
         raise NotImplementedError
 
 
+# [AI] A Task that interleaves several tasks. Used in SFT (supervised fine-tuning) to train on a blend of
+# [AI] datasets, so the model learns many skills at once and each batch contains a mix, instead of finishing one
+# [AI] dataset before starting the next (which could cause the model to forget earlier ones).
 class TaskMixture(Task):
     """
     For SFT Training it becomes useful to train on a mixture of datasets.
@@ -136,9 +176,13 @@ class TaskMixture(Task):
         super().__init__(**kwargs)
         # tasks is a list of Task objects
         self.tasks = tasks
+        # [AI] Sizes of each sub-task; the mixture contains all of their examples (concatenated, then shuffled).
         self.lengths = [len(task) for task in self.tasks]
         self.num_conversations = sum(self.lengths)
         # Build list of all (task_idx, local_idx) pairs
+        # [AI] index_map[k] = (which task, which example within that task) for the k-th conversation of the
+        # [AI] mixture. The list is shuffled once with a fixed seed (42), so the order is deterministic and
+        # [AI] reproducible across runs/ranks.
         self.index_map = []
         for task_idx, task_length in enumerate(self.lengths):
             for local_idx in range(task_length):
@@ -151,6 +195,8 @@ class TaskMixture(Task):
     def num_examples(self):
         return self.num_conversations
 
+    # [AI] Look up the shuffled position, then delegate to the sub-task. Listing a task twice in `tasks` simply
+    # [AI] adds its examples twice to index_map, i.e. oversamples it.
     def get_example(self, index):
         """
         Access conversations according to a deterministic shuffle of all examples.
@@ -161,6 +207,8 @@ class TaskMixture(Task):
         return self.tasks[task_idx][local_idx]
 
 
+# [AI] Unlike TaskMixture, no shuffling: tasks are concatenated in order (task 1's examples, then task 2's, ...).
+# [AI] Useful for a curriculum, e.g. easy data first, harder data later.
 class TaskSequence(Task):
     """
     For SFT Training sometimes we want to sequentially train on a list of tasks.
@@ -176,6 +224,8 @@ class TaskSequence(Task):
     def num_examples(self):
         return self.num_conversations
 
+    # [AI] Walk through the sub-tasks, subtracting each task's length until the index falls inside one of them (a
+    # [AI] linear scan over the number of tasks, which is small).
     def get_example(self, index):
         assert 0 <= index < self.num_conversations, f"Index {index} out of range for sequence with {self.num_conversations} conversations"
         for task_idx, task_length in enumerate(self.lengths):
@@ -184,6 +234,13 @@ class TaskSequence(Task):
             index -= task_length
 
 
+# [AI] Renders a multiple-choice question as a user prompt. Example output for letters A,B and choices "4","5":
+# [AI]   Multiple Choice question: What is 2+2?
+# [AI]   - 4=A
+# [AI]   - 5=B
+#[AI] 
+# [AI]   Respond only with the letter of the correct answer.
+# [AI] The model is expected to reply with just the letter, which categorical evaluation reads off the logits.
 def render_mc(question, letters, choices):
     """
     The common multiple choice rendering format we will use.
@@ -206,6 +263,8 @@ def render_mc(question, letters, choices):
     return query
 
 
+# [AI] Smoke test of slicing: a slice [5:10] of a dataset must give the same item at 0 as item 5 of the full
+# [AI] dataset. (auxiliary_train is MMLU's large training split.)
 if __name__ == "__main__":
     # very lightweight test of slicing
     from tasks.mmlu import MMLU

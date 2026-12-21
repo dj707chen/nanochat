@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Unified evaluation script for base models.
 
@@ -16,6 +17,17 @@ Examples:
     # Quick/approximate evaluation using a single GPU
     python -m scripts.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
 """
+# [AI] OVERVIEW (for readers new to LLM evaluation). A *base* model is a pretrained next-token predictor with no
+# [AI] chat or instruction tuning, so we cannot just "ask" it questions. This script measures it in three
+# [AI] complementary ways:
+# [AI]   1) CORE: accuracy on a suite of in-context-learning (ICL) tasks (from the DCLM paper), "centered" so
+# [AI]     that random guessing scores 0 and perfection scores 1. Answers are chosen by comparing the model's
+# [AI]     likelihood of candidate continuations, not by free-form generation.
+# [AI]   2) BPB (bits per byte): validation loss converted to a unit that does not depend on the tokenizer's
+# [AI]     vocab, so models with different tokenizers remain comparable.
+# [AI]   3) sample: print a few generations so a human can eyeball whether the model is sensible.
+# [AI] When launched with torchrun, each GPU ("rank") handles a slice of the work and the partial results are
+# [AI] summed across ranks with all_reduce (that happens inside evaluate_task / evaluate_bpb).
 import os
 import csv
 import time
@@ -39,13 +51,19 @@ from nanochat.engine import Engine
 # -----------------------------------------------------------------------------
 # CORE evaluation
 
+# [AI] The "eval bundle" is a zip with the CORE benchmark data: core.yaml (task list), eval_meta_data.csv (random
+# [AI] baselines) and eval_data/*.jsonl (one file per task). It is downloaded once and cached under the base dir.
 EVAL_BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
 
 
+# [AI] Callback handed to download_file_with_lock below: it runs once the zip has been downloaded to file_path.
 def place_eval_bundle(file_path):
     """Unzip eval_bundle.zip and place it in the base directory."""
     base_dir = get_base_dir()
     eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
+    # [AI] Extract into a scratch directory first and then move the folder into place, so that a half-extracted
+    # [AI] bundle is never left at the final location (the existence of eval_bundle_dir is what marks the
+    # [AI] download as done).
     with tempfile.TemporaryDirectory() as tmpdir:
         with zipfile.ZipFile(file_path, 'r') as zip_ref:
             zip_ref.extractall(tmpdir)
@@ -54,6 +72,9 @@ def place_eval_bundle(file_path):
     print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
 
 
+# [AI] CORE metric: run every ICL task in core.yaml, compute each task's accuracy, "center" it against the random
+# [AI] baseline of that task, and average the centered scores. Centering makes tasks with different chance levels
+# [AI] (e.g. 4-way multiple choice = 25%, 2-way = 50%) contribute on the same 0..1 scale.
 def evaluate_core(model, tokenizer, device, max_per_task=-1):
     """
     Evaluate a base model on the CORE benchmark.
@@ -65,6 +86,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     if not os.path.exists(eval_bundle_dir):
         download_file_with_lock(EVAL_BUNDLE_URL, "eval_bundle.zip", postprocess_fn=place_eval_bundle)
 
+    # [AI] core.yaml lists the ICL tasks: each has a label, a task type, a dataset file, and the number of few-
+    # [AI] shot examples.
     config_path = os.path.join(eval_bundle_dir, "core.yaml")
     data_base_path = os.path.join(eval_bundle_dir, "eval_data")
     eval_meta_data = os.path.join(eval_bundle_dir, "eval_meta_data.csv")
@@ -74,6 +97,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     tasks = config['icl_tasks']
 
     # Load random baseline values
+    # [AI] Random-guess accuracy per task, as a PERCENTAGE (0-100) in the CSV (e.g. 25 for 4-way multiple
+    # [AI] choice). That is why it is multiplied by 0.01 when centering below.
     random_baselines = {}
     with open(eval_meta_data, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
@@ -85,9 +110,21 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     # Evaluate each task
     results = {}
     centered_results = {}
+    # [AI] Tasks are evaluated sequentially. Each task is a list of examples; evaluate_task
+    # [AI] (nanochat/core_eval.py) splits the examples across ranks.
     for task in tasks:
         start_time = time.time()
         label = task['label']
+        # [AI] Per-task settings passed to evaluate_task. task_type is one of:
+        # [AI]   - 'multiple_choice': same question, several candidate answers; pick the answer the model finds
+        # [AI]     most likely.
+        # [AI]   - 'schema': same continuation, several candidate contexts; pick the context under which the
+        # [AI]     continuation is most likely (Winograd-style tasks).
+        # [AI]   - 'language_modeling': the model must reproduce the continuation exactly when greedily
+        # [AI]     decoding.
+        # [AI] num_fewshot is how many solved examples are pasted before the question in the prompt (in-context
+        # [AI] learning); continuation_delimiter is the string placed between the question/context and the answer
+        # [AI] (default a space).
         task_meta = {
             'task_type': task['icl_task_type'],
             'dataset_uri': task['dataset_uri'],
@@ -98,22 +135,38 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 
         data_path = os.path.join(data_base_path, task_meta['dataset_uri'])
         with open(data_path, 'r', encoding='utf-8') as f:
+            # [AI] Each line of the dataset file is one JSON object (a "JSONL" file): one evaluation example.
             data = [json.loads(line.strip()) for line in f]
 
         # Shuffle for consistent subsampling when using max_per_task
+        # [AI] The shuffle uses a fixed seed so that --max-per-task always selects the same random subset (the
+        # [AI] files may be sorted in some way, so just taking the first N could be biased). This makes quick
+        # [AI] runs reproducible.
         shuffle_rng = random.Random(1337)
         shuffle_rng.shuffle(data)
         if max_per_task > 0:
             data = data[:max_per_task]
 
+        # [AI] Under the hood (nanochat/core_eval.py), for every example: render the few-shot prompt(s),
+        # [AI] tokenize, pad into a batch, run one forward pass, and then
+        # [AI]   - multiple_choice / schema: pick the candidate with the lowest mean cross-entropy loss over
+        # [AI]     its answer tokens;
+        # [AI]   - language_modeling: check that the argmax prediction equals the true continuation at every
+        # [AI]     position.
+        # [AI] Examples are strided across ranks and the per-example correctness vector is all_reduce-summed, so
+        # [AI] the returned accuracy (a float in 0..1) is identical on every rank.
         accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
         results[label] = accuracy
         random_baseline = random_baselines[label]
+        # [AI] Centered accuracy = (acc - baseline) / (1 - baseline), with baseline in 0..1 (hence the 0.01
+        # [AI] factor, see above). 0 means "no better than random guessing", 1 means perfect; it can be negative
+        # [AI] if worse than chance.
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
         centered_results[label] = centered_result
         elapsed = time.time() - start_time
         print0(f"accuracy: {accuracy:.4f} | centered: {centered_result:.4f} | time: {elapsed:.2f}s")
 
+    # [AI] CORE = unweighted mean of the centered accuracies over all tasks (every task counts equally).
     core_metric = sum(centered_results.values()) / len(centered_results)
     out = {
         "results": results,
@@ -137,6 +190,7 @@ def main():
     args = parser.parse_args()
 
     # Parse evaluation modes
+    # [AI] --eval is a comma-separated list; turn it into a set and reject unknown names early.
     eval_modes = set(mode.strip() for mode in args.eval.split(','))
     valid_modes = {'core', 'bpb', 'sample'}
     invalid = eval_modes - valid_modes
@@ -144,11 +198,18 @@ def main():
         parser.error(f"Invalid eval modes: {invalid}. Valid: {valid_modes}")
 
     # Distributed / precision setup
+    # [AI] Pick cuda/mps/cpu, then compute_init sets up the (optional) distributed process group when launched
+    # [AI] with torchrun and returns this process's rank/world-size info plus the torch device to use.
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # Load model and tokenizer
+    # [AI] Load a pretrained checkpoint (phase="eval" puts the model in eval mode) together with its tokenizer,
+    # [AI] and the metadata saved at training time (model config, step number, ...).
     model, tokenizer, meta = load_model("base", device, phase="eval", model_tag=args.model_tag, step=args.step)
+    # [AI] The context length the model was trained with; the BPB data loader uses it as the row length.
     sequence_len = meta["model_config"]["sequence_len"]
+    # [AI] 1D tensor of shape (vocab_size,): number of UTF-8 bytes each token id represents (0 for special
+    # [AI] tokens). Needed by BPB to normalize the loss per byte of text instead of per token.
     token_bytes = get_token_bytes(device=device)
     model_name = f"base_model (step {meta['step']})"
     model_slug = f"base_model_{meta['step']:06d}"
@@ -163,6 +224,8 @@ def main():
     unconditioned_samples = []
 
     # --- Sampling ---
+    # [AI] Sampling is only for human inspection. Only rank 0 does it (below), otherwise every GPU would print
+    # [AI] duplicates.
     if 'sample' in eval_modes:
         print0("\n" + "="*80)
         print0("Model Samples")
@@ -177,10 +240,18 @@ def main():
                 "My favorite color is",
                 "If 5*x + 3 = 13, then x is",
             ]
+            # [AI] Engine = nanochat's inference wrapper: runs the prompt through the model once (prefill), then
+            # [AI] decodes token by token using a KV cache so past tokens are not recomputed.
             engine = Engine(model, tokenizer)
             print0("\nConditioned samples:")
             for prompt in prompts:
+                # [AI] Prepending <|bos|> (beginning-of-sequence) mimics how pretraining documents start, so the
+                # [AI] model is in a familiar state. The result is a list of token ids.
                 tokens = tokenizer(prompt, prepend="<|bos|>")
+                # [AI] temperature=0 means greedy decoding (always take the most likely next token), so the
+                # [AI] output is deterministic. max_tokens=16 is just enough to see the start of an answer. The
+                # [AI] returned sequence includes the prompt tokens, which is why the decoded string starts with
+                # [AI] the prompt; the second return value (token masks) is unused.
                 sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
                 sample_str = tokenizer.decode(sample[0])
                 print0("-" * 80)
@@ -188,6 +259,10 @@ def main():
                 samples.append(sample_str)
 
             print0("\nUnconditioned samples:")
+            # [AI] Unconditioned generation: the prompt is only <|bos|>, so the model free-runs and produces "a
+            # [AI] typical document". With temperature=1.0 it samples from its true predicted distribution (no
+            # [AI] sharpening), and num_samples=8 gives 8 different continuations; the prompt is prefilled once
+            # [AI] and its KV cache is shared/copied to every sample.
             tokens = tokenizer("", prepend="<|bos|>")
             uncond, _ = engine.generate_batch(tokens, num_samples=8, max_tokens=128, temperature=1.0)
             for sample in uncond:
@@ -197,24 +272,41 @@ def main():
                 unconditioned_samples.append(sample_str)
 
     # --- BPB evaluation ---
+    # [AI] Bits per byte: total cross-entropy loss (in bits) divided by the number of UTF-8 bytes of the target
+    # [AI] text. Unlike mean loss per token it does not change when the tokenizer/vocab size changes, so it is
+    # [AI] the fair metric for comparing models with different tokenizers. Lower is better.
     if 'bpb' in eval_modes:
         print0("\n" + "="*80)
         print0("BPB Evaluation")
         print0("="*80)
+        # [AI] Tokens consumed per evaluation step across ALL ranks (each rank processes device_batch_size rows
+        # [AI] of sequence_len tokens). split_tokens is rounded down to a whole number of steps so every step is
+        # [AI] full-size.
         tokens_per_step = args.device_batch_size * sequence_len * ddp_world_size
         if args.split_tokens % tokens_per_step != 0:
             # Adjust to nearest multiple
             args.split_tokens = (args.split_tokens // tokens_per_step) * tokens_per_step
             print0(f"Adjusted split_tokens to {args.split_tokens} (must be divisible by {tokens_per_step})")
+        # [AI] Number of forward passes (batches) per rank; each rank sees different rows from the data loader.
         steps = args.split_tokens // tokens_per_step
 
         for split_name in ["train", "val"]:
+            # [AI] Streaming data loader: reads text documents of this split, tokenizes them, and packs them
+            # [AI] (best-fit packing, each document starting with <|bos|>) into rows of sequence_len tokens,
+            # [AI] yielding (inputs, targets) batches where targets are inputs shifted by one. Each rank draws a
+            # [AI] distinct part of the data.
             loader = tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, sequence_len, split_name, device=device)
+            # [AI] Runs `steps` batches without gradients, sums loss (nats) and target bytes over all ranks, and
+            # [AI] returns total_nats / (ln(2) * total_bytes), i.e. nats converted to bits and normalized per
+            # [AI] byte. 'train' and 'val' are both reported so you can see how much the model has overfit to (or
+            # [AI] memorized) its training split.
             bpb = evaluate_bpb(model, loader, steps, token_bytes)
             bpb_results[split_name] = bpb
             print0(f"{split_name} bpb: {bpb:.6f}")
 
     # --- CORE evaluation ---
+    # [AI] CORE needs all ranks to participate (the work is split across them), so it is NOT guarded by ddp_rank
+    # [AI] == 0.
     if 'core' in eval_modes:
         print0("\n" + "="*80)
         print0("CORE Evaluation")
@@ -222,6 +314,9 @@ def main():
         core_results = evaluate_core(model, tokenizer, device, max_per_task=args.max_per_task)
 
         # Write CSV output
+        # [AI] Results were already all-reduced inside evaluate_task, so every rank holds the same numbers; only
+        # [AI] rank 0 writes the CSV (one row per task plus the final CORE row) to avoid concurrent writes to the
+        # [AI] same file.
         if ddp_rank == 0:
             base_dir = get_base_dir()
             output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
@@ -236,6 +331,7 @@ def main():
             print0(f"\nResults written to: {output_csv_path}")
             print0(f"CORE metric: {core_results['core_metric']:.4f}")
 
+    # [AI] Tear down the distributed process group (if any).
     compute_cleanup()
 
 

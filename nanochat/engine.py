@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Engine for efficient inference of our models.
 
@@ -22,6 +23,17 @@ from nanochat.checkpoint_manager import load_model
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
+#[AI] 
+# [AI] CONCEPT (tool use): the model can learn to emit "<|python_start|> 12*7 <|python_end|>" in its output. The
+# [AI] Engine below spots this, runs the expression with the helpers in this section, and injects the answer back
+# [AI] into the token stream. This lets a small model get exact arithmetic / letter counting "for free" instead of
+# [AI] having to memorize it in its weights.
+# [AI] These helpers are a lightweight guard (not a hardened sandbox): the expression is filtered by a character
+# [AI] whitelist and a deny-list below, and is evaluated with a wall-clock timeout.
+
+# [AI] A context manager that raises an exception if the body takes longer than `duration` seconds.
+# [AI] HOW: uses a Unix SIGALRM timer (signal.alarm); when it fires, the handler raises in the main thread, which
+# [AI] interrupts the running eval(). Unix-only and main-thread-only (limitations of the signal module).
 @contextmanager
 def timeout(duration, formula):
     def timeout_handler(signum, frame):
@@ -30,30 +42,45 @@ def timeout(duration, formula):
     signal.signal(signal.SIGALRM, timeout_handler)
     signal.alarm(duration)
     yield
+    # [AI] cancel the pending alarm if the body finished in time (alarm(0) = "disarm")
     signal.alarm(0)
 
+# [AI] Evaluate `formula` with Python's eval under a time limit; returns None on ANY failure (bad syntax, timeout,
+# [AI] division by zero, ...). A wrong calculator call by the model is simply ignored rather than crashing
+# [AI] generation.
 def eval_with_timeout(formula, max_time=3):
     try:
         with timeout(max_time, formula):
             with warnings.catch_warnings():
+                # [AI] malformed model output (e.g. "3(4)") can make the compiler emit SyntaxWarnings;
+                # [AI] keep logs clean
                 warnings.simplefilter("ignore", SyntaxWarning)
+                # [AI] empty __builtins__ and empty locals: the expression cannot call open(), __import__(), etc.
                 return eval(formula, {"__builtins__": {}}, {})
     except Exception as e:
+        # [AI] make sure a still-armed alarm (e.g. from an exception raised mid-body) can't fire later
         signal.alarm(0)
         # print(f"Warning: Failed to eval {formula}, exception: {e}") # it's ok ignore wrong calculator usage
         return None
 
+# [AI] Entry point used by the Engine: decide whether `expr` (decoded text the model wrote between the python
+# [AI] tokens) is something we are willing to evaluate, and if so evaluate it. Returns the result, or None to refuse.
+# [AI] Two kinds of expressions are supported: (1) pure arithmetic, (2) a string method call like "abc".count("a").
 def use_calculator(expr):
     """
     Evaluate a Python expression safely.
     Supports both math expressions and string operations like .count()
     """
     # Remove commas from numbers
+    # [AI] (models often write "1,234"; commas would otherwise be a syntax error / build a tuple)
     expr = expr.replace(",", "")
 
     # Check if it's a pure math expression (old behavior)
+    # [AI] Whitelist approach: only digits, operators, dots, parentheses and spaces are allowed, so no names or
+    # [AI] function calls can appear at all.
     if all([x in "0123456789*+-/.() " for x in expr]):
         if "**" in expr:  # disallow power operator
+            # [AI] (a tiny expression like 9**9**9 could burn huge CPU/memory before the timeout helps)
             return None
         return eval_with_timeout(expr)
 
@@ -64,6 +91,8 @@ def use_calculator(expr):
         return None
 
     # Disallow dangerous patterns
+    # [AI] Defense in depth: substring deny-list of names that could reach files, the interpreter, or object
+    # [AI] internals (the "__" entry blocks dunder-attribute tricks like ().__class__).
     dangerous_patterns = ['__', 'import', 'exec', 'eval', 'compile', 'open', 'file',
                          'input', 'raw_input', 'globals', 'locals', 'vars', 'dir',
                          'getattr', 'setattr', 'delattr', 'hasattr']
@@ -79,6 +108,12 @@ def use_calculator(expr):
     return eval_with_timeout(expr)
 
 # -----------------------------------------------------------------------------
+# [AI] CONCEPT (KV cache): in a Transformer, each new token's attention needs the Keys and Values of ALL previous
+# [AI] tokens at every layer. Without a cache you'd recompute K and V for the whole prefix on every step, so
+# [AI] generating n tokens would cost O(n^2) token-forward-passes in total. With a cache, each step only computes
+# [AI] K/V for the single new token and appends them, so each decode step processes 1 token (attention still reads
+# [AI] the whole cache, i.e. O(n) per step, but the expensive matmuls are not repeated).
+# [AI] Trade-off: the cache costs memory ~ 2 (K and V) * n_layers * batch * seq_len * n_kv_heads * head_dim * bytes.
 class KVCache:
     """
     KV Cache designed for Flash Attention 3's flash_attn_with_kvcache API.
@@ -96,30 +131,46 @@ class KVCache:
         self.n_heads = num_heads
         self.head_dim = head_dim
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
+        # [AI] Allocating the full max length up front (zeros) avoids re-allocating / concatenating on every decode
+        # [AI] step. Only the first cache_seqlens[b] positions of row b hold valid data; the rest is ignored.
+        # [AI] NOTE: H here is the number of KV heads (n_kv_head, may be < number of query heads), which shrinks
+        # [AI] the cache when the model uses grouped-query attention.
         self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         # Current sequence length per batch element (FA3 needs int32)
+        # [AI] This is the "write pointer": the attention kernel writes new K/V at index cache_seqlens[b] and
+        # [AI] attends over [0, cache_seqlens[b] + new_tokens).
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
         # Previous token's normalized embedding for smear (set by model forward pass)
+        # [AI] The "smear" mixes info from the previous token's embedding into the current one. During
+        # [AI] incremental decoding the model only sees 1 token at a time, so it must remember the last one here.
         self.prev_embedding = None
 
     def reset(self):
         """Reset cache to empty state."""
+        # [AI] Just rewinding the pointers is enough; stale K/V values past the pointer are never read.
         self.cache_seqlens.zero_()
         self.prev_embedding = None
 
     def get_pos(self):
         """Get current position (assumes all batch elements at same position)."""
+        # [AI] .item() copies a GPU scalar to the CPU (forces a sync); fine here since it's called once per forward.
         return self.cache_seqlens[0].item()
 
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
+        # [AI] Indexing the first dim returns views (no copy), so the attention kernel can write in place.
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
 
     def advance(self, num_tokens):
         """Advance the cache position by num_tokens."""
+        # [AI] The model calls this once per forward pass (after the last layer) so every layer sees the same
+        # [AI] pre-advance position while it is processing the current tokens.
         self.cache_seqlens += num_tokens
 
+    # [AI] INTENT: sampling several completions of the same prompt. CONCEPT: the prompt (prefill) is identical for
+    # [AI] all samples, so we compute it once with batch size 1 and copy the resulting K/V into every batch row,
+    # [AI] instead of running the (expensive, compute-bound) prompt pass num_samples times.
     def prefill(self, other):
         """
         Copy cached KV from another cache into this one.
@@ -129,34 +180,50 @@ class KVCache:
         assert self.n_layers == other.n_layers and self.n_heads == other.n_heads and self.head_dim == other.head_dim
         assert self.max_seq_len >= other.max_seq_len
         other_pos = other.get_pos()
+        # [AI] Slice assignment broadcasts the batch=1 source across all B rows of the destination
+        # [AI] (shapes: (L, 1, :pos, H, D) -> (L, B, :pos, H, D)). Only the filled prefix is copied.
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
         # Copy smear state: expand batch=1 prev_embedding to num_samples
+        # [AI] expand() is a zero-copy broadcast view; .clone() makes it a real tensor so rows can diverge later.
         if other.prev_embedding is not None:
             self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()
 
 # -----------------------------------------------------------------------------
+# [AI] CONCEPT (sampling): the model outputs "logits", one unnormalized score per vocabulary token. To pick the
+# [AI] next token we turn them into a probability distribution and sample from it.
+# [AI] - temperature T: probs = softmax(logits / T). T < 1 sharpens the distribution (more deterministic),
+# [AI]   T > 1 flattens it (more random). T == 0 is treated as the limit T -> 0, i.e. greedy argmax.
+# [AI] - top-k: keep only the k highest-scoring tokens and renormalize, so very unlikely tokens can never be picked.
+# [AI] The caller passes a torch.Generator (`rng`) so sampling is reproducible for a given seed.
 @torch.inference_mode()
 def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
     assert temperature >= 0.0, "temperature must be non-negative"
     if temperature == 0.0:
+        # [AI] greedy decoding: deterministic, always the single most likely token. (B, vocab) -> (B, 1)
         return torch.argmax(logits, dim=-1, keepdim=True)
     if top_k is not None and top_k > 0:
         k = min(top_k, logits.size(-1))
+        # [AI] vals, idx: (B, k) top scores (sorted descending) and their vocabulary ids
         vals, idx = torch.topk(logits, k, dim=-1)
         vals = vals / temperature
+        # [AI] softmax only over the k survivors => this is the renormalization step of top-k sampling
         probs = F.softmax(vals, dim=-1)
+        # [AI] `choice` is a position within the top-k list, (B, 1); map it back to a real vocabulary id
         choice = torch.multinomial(probs, num_samples=1, generator=rng)
         return idx.gather(1, choice)
     else:
+        # [AI] plain sampling from the full vocabulary distribution
         logits = logits / temperature
         probs = F.softmax(logits, dim=-1)
         return torch.multinomial(probs, num_samples=1, generator=rng)
 
 # -----------------------------------------------------------------------------
 
+# [AI] One RowState per sample in the batch. Rows in a batch can be in different situations at the same time (one
+# [AI] may be in the middle of a calculator call, another already finished), so this bookkeeping is kept per row.
 class RowState:
     # Per-row state tracking during generation
     def __init__(self, current_tokens=None):
@@ -166,12 +233,17 @@ class RowState:
         self.python_expr_tokens = [] # Tokens of the current python expression
         self.completed = False # Whether this row has completed generation
 
+# [AI] The Engine drives autoregressive generation: repeatedly feed tokens to the model, sample one new token per
+# [AI] row, append, and repeat. It wraps the KV cache, sampling, and the calculator tool-use state machine.
 class Engine:
 
     def __init__(self, model, tokenizer):
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
 
+    # [AI] This is a Python generator: it `yield`s one (token_column, token_masks) per step so callers can stream
+    # [AI] output as it is produced. torch.inference_mode() disables autograd bookkeeping (no graph, no saved
+    # [AI] activations), which saves memory and a bit of time since we never call backward() here.
     @torch.inference_mode()
     def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
         """Same as generate, but does single prefill and then clones the KV cache."""
@@ -179,10 +251,12 @@ class Engine:
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE
+        # [AI] dedicated RNG so sampling is reproducible and doesn't disturb the global torch random state
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
 
         # Get the special tokens we need to coordinate the tool use state machine
+        # [AI] (these ids are learned/used during chat finetuning; see render_conversation in tokenizer.py)
         get_special = lambda s: self.tokenizer.encode_special(s)
         python_start = get_special("<|python_start|>")
         python_end = get_special("<|python_end|>")
@@ -192,7 +266,13 @@ class Engine:
         bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
 
         # 1) Run a batch 1 prefill of the prompt tokens
+        # [AI] CONCEPT (prefill vs decode): inference has two phases. PREFILL processes the whole prompt in a single
+        # [AI] forward pass (all prompt tokens in parallel, so it keeps the GPU busy) and fills the KV cache.
+        # [AI] DECODE then generates one token at a time, reading the cache; each step handles a single token per
+        # [AI] row, so it is typically limited by memory bandwidth (reading weights + cache) rather than compute.
         m = self.model.config
+        # [AI] n_kv_head can be smaller than n_head (grouped-query attention) => smaller cache;
+        # [AI] head_dim = embedding width split evenly across the query heads
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
         kv_cache_prefill = KVCache(
             batch_size=1,
@@ -201,11 +281,15 @@ class Engine:
             dtype=dtype,
             **kv_model_kwargs,
         )
-        ids = torch.tensor([tokens], dtype=torch.long, device=device)
-        logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
+        ids = torch.tensor([tokens], dtype=torch.long, device=device)  # [AI] (1, T_prompt) token ids
+        logits = self.model.forward(ids, kv_cache=kv_cache_prefill)  # [AI] (1, T_prompt, vocab_size)
+        # [AI] Only the logits at the LAST prompt position predict the first new token. expand() broadcasts the
+        # [AI] single row to num_samples rows without copying memory (each sample then samples independently).
         logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
 
         # 2) Replicate the KV cache for each sample/row
+        # [AI] Size the decode cache to prompt + max_tokens when known (smaller allocation => less memory);
+        # [AI] otherwise fall back to the model's maximum context length.
         kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
         kv_cache_decode = KVCache(
             batch_size=num_samples,
@@ -214,6 +298,7 @@ class Engine:
             dtype=dtype,
             **kv_model_kwargs,
         )
+        # [AI] Prompt is computed once (batch=1) and copied to all rows, rather than recomputed num_samples times
         kv_cache_decode.prefill(kv_cache_prefill)
         del kv_cache_prefill # no need to keep this memory around
 
@@ -221,6 +306,8 @@ class Engine:
         row_states = [RowState(tokens.copy()) for _ in range(num_samples)]
 
         # 4) Main generation loop
+        # [AI] Each iteration = one decode step: sample from the current logits, handle tool-use logic on the CPU,
+        # [AI] then run the model on the chosen tokens (1 token per row) to get logits for the next iteration.
         num_generated = 0
         while True:
             # Stop condition: we've reached max tokens
@@ -232,9 +319,15 @@ class Engine:
 
             # Sample the next token for each row
             next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
+            # [AI] .tolist() moves the (B,) ids to the CPU in one transfer so the per-row Python logic below is cheap
             sampled_tokens = next_ids[:, 0].tolist()
 
             # Process each row: choose the next token, update state, optional tool use
+            # [AI] CONCEPT (tool-use state machine): per row we track whether we're inside
+            # [AI] <|python_start|> ... <|python_end|>. On python_end we run the calculator on the collected tokens
+            # [AI] and queue "<|output_start|> result <|output_end|>" in `forced_tokens`. Those are then emitted
+            # [AI] on subsequent steps INSTEAD of the sampled token (the model is "told" the result), and the
+            # [AI] mask records 0 for them so training code (e.g. RL) knows they were not sampled by the model.
             token_column = [] # contains the next token id along each row
             token_masks = [] # contains the mask (was it sampled (1) or forced (0)?) along each row
             for i, state in enumerate(row_states):
@@ -257,6 +350,8 @@ class Engine:
                     if state.python_expr_tokens:
                         expr = self.tokenizer.decode(state.python_expr_tokens)
                         result = use_calculator(expr)
+                        # [AI] result is None when the expression was refused / invalid: then nothing is injected
+                        # [AI] and the model just keeps generating on its own
                         if result is not None:
                             result_tokens = self.tokenizer.encode(str(result))
                             state.forced_tokens.append(output_start)
@@ -267,13 +362,21 @@ class Engine:
                     state.python_expr_tokens.append(next_token)
 
             # Yield the token column
+            # [AI] (generator: execution pauses here until the caller asks for the next step => streaming output)
             yield token_column, token_masks
             num_generated += 1
 
             # Prepare logits for next iteration
+            # [AI] Decode step: feed ONLY the new token of each row, shape (B, 1). The KV cache supplies all earlier
+            # [AI] context, so this costs one token of compute per row rather than re-running the whole sequence.
+            # [AI] Note rows that already finished keep being fed tokens until all rows are done (batch stays
+            # [AI] rectangular), their output is just ignored by the callers.
             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
             logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
 
+    # [AI] Convenience wrapper around the streaming generator: consume it fully and return finished sequences.
+    # [AI] Returns (results, masks): per-sample token lists including the prompt, and a parallel 0/1 list marking
+    # [AI] which tokens were sampled by the model (1) vs. part of the prompt or forced by the tool (0).
     def generate_batch(self, tokens, num_samples=1, **kwargs):
         """
         Non-streaming batch generation that just returns the final token sequences.
@@ -285,6 +388,8 @@ class Engine:
         results = [tokens.copy() for _ in range(num_samples)]
         masks = [[0] * len(tokens) for _ in range(num_samples)]
         completed = [False] * num_samples
+        # [AI] Rows finish at different times; once a row has seen a terminator we stop appending to it
+        # [AI] (the terminator itself is not stored).
         for token_column, token_masks in self.generate(tokens, num_samples, **kwargs):
             for i, (token, mask) in enumerate(zip(token_column, token_masks)):
                 if not completed[i]:
@@ -317,6 +422,7 @@ if __name__ == "__main__":
     prompt_tokens = tokenizer.encode("The chemical formula of water is", prepend=bos_token_id)
     # generate the reference sequence using the model.generate() function
     generated_tokens = []
+    # [AI] CUDA kernels run asynchronously; synchronize() before reading the clock so timings are accurate
     torch.cuda.synchronize()
     t0 = time.time()
     stream = model.generate(prompt_tokens, **kwargs)
@@ -345,6 +451,8 @@ if __name__ == "__main__":
     t1 = time.time()
     print(f"Engine time: {t1 - t0:.2f}s")
     # compare the two sequences
+    # [AI] With temperature=0 (greedy) both paths are deterministic, so they should produce identical tokens
+    # [AI] if the KV-cache implementation is correct.
     for i in range(len(reference_ids)):
         if reference_ids[i] != generated_tokens[i]:
             print(f"Mismatch at {i}: {reference_ids[i]} != {generated_tokens[i]}")

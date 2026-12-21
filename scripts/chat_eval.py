@@ -1,3 +1,4 @@
+# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
 """
 Evaluate the Chat model.
 All the generic code lives here, and all the evaluation-specific
@@ -8,6 +9,14 @@ python -m scripts.chat_eval -i sft -a ARC-Easy
 torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
 """
 
+# [AI] OVERVIEW. Evaluating a *chat* model (after SFT/RL) on benchmark tasks from tasks/*.py. Every Task yields
+# [AI] "conversations" (a dict with a "messages" list of {"role", "content"} items, last one being the reference
+# [AI] assistant answer). Two evaluation styles exist, selected by task.eval_type:
+# [AI]   - generative: the model writes a free-form answer (GSM8K math, HumanEval code); we run the task's
+# [AI]     checker on it.
+# [AI]   - categorical: multiple choice (MMLU, ARC); we do NOT sample text, we look at which answer letter the
+# [AI]     model assigns the highest logit to. This is faster (one forward pass, batchable) and easier for
+# [AI]     small models.
 import argparse
 from functools import partial
 import torch
@@ -25,21 +34,37 @@ from tasks.gsm8k import GSM8K
 # -----------------------------------------------------------------------------
 # Generative evaluation loop (we go one problem at a time, sample, evaluate)
 
+# [AI] Generative evaluation: one problem at a time, sample num_samples completions, check each with the task's
+# [AI] own evaluator, and count the problem as solved if ANY sample passes (this is the "pass@k" metric with
+# [AI] k=num_samples; with the default k=1 it is plain accuracy). Problems are strided across GPU ranks (rank r
+# [AI] does r, r+W, r+2W, ...).
 def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=None):
 
+    # [AI] Read distributed info from the environment (ddp is False for a normal single-process run).
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
 
+    # [AI] max_problems lets you do a quick, truncated run on only the first N problems of the task.
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
 
     # Run the evaluation
     num_passed, total = 0, 0
+    # [AI] Data parallelism over problems: this rank handles only every ddp_world_size-th problem.
     for i in range(ddp_rank, num_problems, ddp_world_size):
         conversation = task_object[i]
 
         # Tokenize the prompt
+        # [AI] render_for_completion tokenizes the conversation in chat format WITHOUT the final assistant
+        # [AI] message and appends the <|assistant_start|> token, so the model is "primed" to produce the
+        # [AI] assistant's reply. Returns a list of ids.
         encoded_prompt = tokenizer.render_for_completion(conversation)
         # Get the completions
+        # [AI] generate_batch prefills the prompt once and then decodes num_samples sequences in parallel (the KV
+        # [AI] cache is replicated per sample). Each returned sequence is prompt + completion (as a list of token
+        # [AI] ids); the second return value (per-token masks) is unused here. temperature/top_k control sampling
+        # [AI] randomness (temperature=0 is greedy, so all num_samples would be identical); max_tokens caps the
+        # [AI] completion length. Because we handle one problem at a time with batch = num_samples, the GPU is
+        # [AI] poorly utilized when num_samples=1 (decoding is memory-bound).
         results, _ = engine.generate_batch(
             encoded_prompt,
             num_samples=num_samples,
@@ -48,10 +73,15 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
             top_k=top_k,
         )
         # Decode the completions as text
+        # [AI] Strip the prompt tokens off each result so that only the newly generated completion is decoded to
+        # [AI] text.
         prefix_length = len(encoded_prompt)
         completions = [tokenizer.decode(result_tokens[prefix_length:]) for result_tokens in results]
         # Evaluate success criteria
+        # [AI] The task decides what "correct" means (e.g. GSM8K: final number after '####' matches; HumanEval:
+        # [AI] generated code passes the unit tests). Returns one boolean/int per sample.
         outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
+        # [AI] pass@k: success if at least one of the k samples is correct.
         passed = any(outcomes)
 
         # Keep stats
@@ -59,12 +89,18 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
         num_passed += int(passed)
 
         # Logging (overwrite the same line in the console)
+        # [AI] Live progress on one console line: "\r" returns the cursor to the line start and "\033[K" (ANSI
+        # [AI] escape) erases the line, so each update overwrites the previous one; flush=True makes it appear
+        # [AI] immediately.
         print(f"\r\033[KRank {ddp_rank} | {num_passed}/{total} ({100*num_passed/total:.2f}%)", end='', flush=True)
 
     # Finish the in-place progress line with a newline before final summary
     print()
 
     # Aggregate results across all ranks
+    # [AI] Each rank only saw a subset of the problems, so sum the pass counts and totals over all ranks.
+    # [AI] all_reduce needs tensors living on the device (NCCL requirement); .item() copies the result back to a
+    # [AI] Python int (a host-device sync).
     if ddp:
         num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
         total_tensor = torch.tensor([total], dtype=torch.long, device=device)
@@ -84,41 +120,72 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
 # A lot easier because we don't have to sample. Therefore, we can actually go
 # batches at a time and just check the logits for correct answer choices.
 
+# [AI] Categorical (multiple-choice) evaluation. No sampling is needed: feed the prompt, look at the model's
+# [AI] output logits at the final position (where it would emit the answer letter), and compare the logits of
+# [AI] just the allowed letters (e.g. A/B/C/D). The letter with the highest logit is the prediction. Since
+# [AI] independent problems can be batched, we process batch_size problems per forward pass, which is much faster
+# [AI] than the generative loop.
 def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None):
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
+    # [AI] Prompts in a batch have different lengths, so shorter ones are padded on the right up to the longest.
+    # [AI] Any token works as padding: the model is causal (position t only attends to positions <= t), so pad
+    # [AI] tokens placed AFTER the real prompt cannot influence the logits at the real positions we read.
     bos = tokenizer.get_bos_token_id() # use BOS as pad token is ok, these positions are ignored
 
     # We'll process batches of independent problems at a time because there is no sampling needed
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
+    # [AI] Ceiling division via negative floor division: ceil(x / y) == -(-x // y). The last batch may be
+    # [AI] smaller.
     ceil_div = lambda x, y: -(-x // y)
     num_batches = ceil_div(num_problems, batch_size)
 
     # Run the evaluation
+    # [AI] Maps a letter string -> its token id. The answer letter must be exactly one token, and tokenizing the
+    # [AI] same few letters over and over would be wasted work.
     letter_to_id_cache = {} # many letters will repeat often, let's save the tokenizer some work
     num_passed, total = 0, 0
+    # [AI] Same striding as before, but over batches instead of single problems. i0:i1 is this batch's slice of
+    # [AI] problems.
     for i in range(ddp_rank, num_batches, ddp_world_size):
         i0, i1 = i * batch_size, min((i + 1) * batch_size, num_problems)
 
         # Prepare the batch of problems. They might all be of different length, so we pad/collate them.
+        # [AI] Build the batch: render each problem as a prompt (assistant answer removed, assistant-start token
+        # [AI] appended).
         conversations = [task_object[ii] for ii in range(i0, i1)]
         prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
+        # [AI] Length of the longest prompt in this batch; everything is padded to this length to form a
+        # [AI] rectangular tensor.
         max_length = max(len(ids) for ids in prompt_ids)
+        # [AI] Index of the LAST real prompt token (the <|assistant_start|> token) of each row. The model's
+        # [AI] output at that position is its prediction for the next token, i.e. the answer letter. Needed
+        # [AI] because rows have different lengths.
         answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
+        # [AI] Right-pad every prompt with the BOS id to max_length (pad value is irrelevant, see the comment on
+        # [AI] `bos`).
         padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
+        # [AI] Shape (B, T) int64 tensor of token ids, moved to the model's device.
         prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
 
         # Get the logits for the whole batch of conversations in parallel (efficiency win here)
+        # [AI] no_grad: this is inference only, so skip autograd bookkeeping (saves memory and time).
         with torch.no_grad():
+            # [AI] Without targets the model returns logits for EVERY position: shape (B, T, V) with V = vocab
+            # [AI] size. We only need one position per row, so most of this tensor is unused work/memory (a
+            # [AI] possible optimization, not done here).
             logits = model(prompt_ids) # (B, T, V)
 
         # Focus on the available answer on just the letters corresponding to choices
         # Note that this helps the evaluation a lot because it specifically narrows the focus to only the available letters
         # The much harder alternative would be to just generate from the Assistant and check if it responded with the correct
         # letter (e.g. A, B, C, D), but evaluations typically make the task easier in this way.
+        # [AI] Now score each problem in the batch separately, using the logits row computed above.
         for idx, conversation in enumerate(conversations):
             # get the token ids of all the available letters of this problem
+            # [AI] Each multiple-choice conversation carries its allowed answer letters (see tasks/mmlu.py,
+            # [AI] tasks/arc.py).
             letters = conversation['letters']
             letter_ids = []
             for letter in letters:
@@ -129,11 +196,18 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
                 letter_ids.append(letter_to_id_cache[letter])
             # focus logits just down to the answer position and the available letters of the answer
             answer_pos = answer_time_positions[idx]
+            # [AI] Advanced indexing -> 1D tensor of length len(letters): the model's raw score (logit) for each
+            # [AI] allowed letter at the answer position. Restricting to valid letters means the model cannot
+            # [AI] "lose" by emitting some other token.
             focus_logits = logits[idx, answer_pos, letter_ids]
             # get the argmax letter (the predicted answer)
+            # [AI] Index (0..len(letters)-1) of the highest-scoring letter; .item() moves it to a Python int
+            # [AI] (host-device sync).
             argmax_letter_id = focus_logits.argmax(dim=-1).item()
             predicted_letter = letters[argmax_letter_id]
             # evaluate the outcome
+            # [AI] Compares the predicted letter to the reference answer letter stored in the conversation;
+            # [AI] returns a bool.
             outcome = task_object.evaluate(conversation, predicted_letter)
             num_passed += int(outcome)
             total += 1
@@ -147,16 +221,23 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         num_passed = num_passed_tensor.item()
         total = total_tensor.item()
 
+    # [AI] Plain accuracy over all evaluated problems (identical on every rank after the all_reduce above).
     average = num_passed/total
     print0(f"Final: {num_passed}/{total} ({100*average:.2f}%)")
     return average
 
 # -----------------------------------------------------------------------------
 
+# [AI] Glue: build the right Task object by name, then dispatch on its eval_type. Note that batch_size is only
+# [AI] used for categorical tasks, while num_samples / max_new_tokens / temperature / top_k only affect
+# [AI] generative tasks.
 def run_chat_eval(task_name, model, tokenizer, engine,
                    batch_size=1, num_samples=1, max_new_tokens=512, temperature=0.0, top_k=50,
                    max_problems=None):
     # Create the evaluation object
+    # [AI] Name -> factory. functools.partial pre-binds the constructor arguments (dataset subset and split)
+    # [AI] without creating the object yet; calling task_module() below instantiates it (this may download the
+    # [AI] dataset). We evaluate on the held-out "test" splits.
     task_module = {
         'HumanEval': HumanEval,
         'MMLU': partial(MMLU, subset="all", split="test"),
@@ -166,6 +247,7 @@ def run_chat_eval(task_name, model, tokenizer, engine,
     }[task_name]
     task_object = task_module()
     # Run the evaluation
+    # [AI] Dispatch on the evaluation style of the task (see the overview at the top of the file).
     if task_object.eval_type == 'generative':
         acc = run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=max_problems)
     elif task_object.eval_type == 'categorical':
@@ -175,6 +257,7 @@ def run_chat_eval(task_name, model, tokenizer, engine,
     return acc
 
 # -----------------------------------------------------------------------------
+# [AI] Command-line entry point: parse arguments, load the model, evaluate the chosen tasks, print ChatCORE.
 if __name__ == "__main__":
 
     # Parse command-line arguments
@@ -195,11 +278,16 @@ if __name__ == "__main__":
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 
+    # [AI] Load a chat checkpoint (source 'sft' or 'rl') in eval mode, and wrap it in an Engine for fast KV-
+    # [AI] cached sampling.
     model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
     engine = Engine(model, tokenizer)
 
     # Get the tasks to evaluate on
     all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
+    # [AI] Accuracy that a random/trivial guesser would get on each task. Used to "center" the scores for
+    # [AI] ChatCORE. Multiple choice with 4 options -> 25%. Open-ended tasks (math answer, code) have ~0% chance
+    # [AI] level.
     baseline_accuracies = {
         'ARC-Easy': 0.25, # multiple choice 1 of 4 => 25%
         'ARC-Challenge': 0.25, # multiple choice 1 of 4 => 25%
@@ -207,6 +295,7 @@ if __name__ == "__main__":
         'GSM8K': 0.0, # open-ended => 0%
         'HumanEval': 0.0, # open-ended => 0%
     }
+    # [AI] Default: all tasks. Otherwise a '|'-separated list, e.g. -a "ARC-Easy|GSM8K".
     task_names = all_tasks if args.task_name is None else args.task_name.split('|')
 
     # Run all the task evaluations sequentially
@@ -225,6 +314,8 @@ if __name__ == "__main__":
         results[task_name] = acc
         print0(f"{task_name} accuracy: {100 * acc:.2f}%")
 
+    # [AI] Note: ChatCORE is only computed if ALL five tasks were evaluated; otherwise the mean would not be
+    # [AI] comparable.
     # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
     # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
     all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
@@ -232,9 +323,11 @@ if __name__ == "__main__":
         centered_mean = 0
         for task_name, acc in results.items():
             baseline_acc = baseline_accuracies.get(task_name, 0.0)
+            # [AI] Rescale so baseline -> 0 and perfect -> 1 (same idea as the CORE metric in base_eval.py).
             centered_acc = (acc - baseline_acc) / (1.0 - baseline_acc)
             centered_mean += centered_acc
         chatcore_metric = centered_mean / len(results)
         print0(f"ChatCORE metric: {chatcore_metric:.4f}")
 
+    # [AI] Tear down the distributed process group (if any).
     compute_cleanup()
