@@ -29,6 +29,8 @@ from typing import Optional
 
 # -----------------------------------------------------------------------------
 
+# [Codex] Report failure modes as data. One failed program should cost one evaluation attempt
+#         without interrupting scoring of the remaining examples.
 @dataclass
 class ExecutionResult:
     """Result of executing Python code in a sandbox."""
@@ -44,6 +46,8 @@ class ExecutionResult:
 # resource limits and disables destructive functions to protect against
 # accidents (a fork bomb, deleting files, killing other processes, ...).
 # It is trivially bypassable by adversarial code, see docstring above.
+# [Codex] The child limits OpenMP threads to reduce contention across evaluations. On macOS the
+#         guard skips the resource limits, so maximum_memory_bytes is not enforced there.
 GUARD = r"""
 import faulthandler, builtins, os, shutil, subprocess, sys
 maximum_memory_bytes = {maximum_memory_bytes}
@@ -94,10 +98,14 @@ def execute_code(
         >>> result.stdout
         'hello world\\n'
     """
-    # the guard runs first, then the untrusted code (with fresh globals, as a repr'd literal)
+    # [Codex] Embed the candidate as a quoted literal. This keeps its indentation and quotation
+    #         marks intact. The fresh namespace separates its variables from the runner's setup.
     guard = GUARD.format(maximum_memory_bytes=maximum_memory_bytes)
     program = guard + f"\nexec(compile({code!r}, '<llm>', 'exec'), {{'__name__': '__main__'}})\n"
 
+    # [Codex] A fresh interpreter and temporary directory add startup cost per candidate but avoid
+    #         sharing Python state between examples. The parent captures output in memory and
+    #         enforces the timeout.
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
             process = subprocess.run(
@@ -123,6 +131,8 @@ def execute_code(
     stderr = process.stderr
     # the last line of the traceback identifies the exception, e.g. "TypeError: ..."
     error = None if success else (stderr.strip().splitlines() or ["Execution failed"])[-1]
+    # [Codex] Detect a reported Python allocation failure from the traceback. This flag is a
+    #         diagnostic and does not measure peak resident memory.
     memory_exceeded = "MemoryError" in stderr
     result = ExecutionResult(
         success=success,

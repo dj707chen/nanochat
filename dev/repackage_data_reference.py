@@ -32,11 +32,13 @@ from datasets import load_dataset
 import pyarrow.parquet as pq
 import pyarrow as pa
 
-# You can change these:
+# [Codex] This reference job reads the source corpus and can upload the resulting directory. Normal
+#         training downloads the already prepared shards through nanochat.dataset.
 dataset_tag = "climbmix"
 upload_to_hf = True
 
-# Dataset configurations:
+# [Codex] Normalize two source schemas to one text column. ClimbMix needs a GPT-2 decode first so
+#         the new tokenizer can learn from text independently of the source token IDs.
 if dataset_tag == "fineweb_edu":
     dataset_kwargs = {
         "path": "HuggingFaceFW/fineweb-edu",
@@ -65,7 +67,8 @@ else:
 # Source dataset
 ds = load_dataset(**dataset_kwargs)
 
-# Shuffle to scramble the order
+# [Codex] Shuffle before sharding so a small download still samples different parts of the corpus.
+#         A fixed seed makes the ordering reproducible for the same source dataset.
 ds = ds.shuffle(seed=42)
 ndocs = len(ds) # total number of documents to process
 print(f"Total number of documents: {ndocs}")
@@ -74,7 +77,8 @@ print(f"Total number of documents: {ndocs}")
 output_dir = f"/home/ubuntu/.cache/nanochat/base_data_{output_dirname}"
 os.makedirs(output_dir, exist_ok=True)
 
-# Write to parquet files
+# [Codex] Buffer roughly one shard in RAM. Wait for a complete row group before writing, so the
+#         character budget is a threshold and the compressed file size varies with the text.
 chars_per_shard = 250_000_000
 row_group_size = 1024 # HF uses 1000 but we use multiple of 2, nicer for distributed data loader later
 shard_docs = []
@@ -90,9 +94,14 @@ for doc in ds:
     shard_characters += len(text)
     collected_enough_chars = shard_characters >= chars_per_shard
     docs_multiple_of_row_group_size = len(shard_docs) % row_group_size == 0
+    # [Codex] Both conditions must hold. This loop has no final flush for a partial tail, so a
+    #         final undersized group of documents stays unwritten.
     if collected_enough_chars and docs_multiple_of_row_group_size: # leads to ~100MB of text (compressed)
         shard_path = os.path.join(output_dir, f"shard_{shard_index:05d}.parquet")
         shard_table = pa.Table.from_pydict({"text": shard_docs})
+        # [Codex] Compress whole documents with Zstandard to reduce disk and network traffic. Skip
+        #         dictionaries and statistics because long unique text is scanned sequentially
+        #         during pretraining.
         pq.write_table(
             shard_table,
             shard_path,
@@ -102,6 +111,8 @@ for doc in ds:
             compression_level=3,
             write_statistics=False, # not needed for text
         )
+        # [Codex] Estimate remaining wall time from all finished documents to smooth out variations
+        #         in document length and compression cost.
         t1 = time.time()
         dt = t1 - t0 # for this shard alone
         t0 = t1
@@ -116,7 +127,8 @@ for doc in ds:
         shard_characters = 0
         shard_index += 1
 
-# Demonstration of how the data was later uploaded to HuggingFace
+# [Codex] Upload the completed files as a separate stage. This is a network write to the configured
+#         dataset repository and its time is excluded from the estimates above.
 if upload_to_hf:
     from huggingface_hub import HfApi
     token = os.getenv("HF_TOKEN")

@@ -35,6 +35,8 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     warn_on_legacy = ddp_rank == 0 and split == "train" # rank 0 on train split will warn on legacy
     parquet_paths = list_parquet_files(warn_on_legacy=warn_on_legacy)
     assert len(parquet_paths) != 0, "No dataset parquet files found, did you run dataset.py?"
+    # [Codex] The last sorted shard is held out. All ranks use the same split, then take disjoint
+    #         row groups so the workers do not train on duplicate copies of a batch.
     parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
 
     resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
@@ -51,6 +53,9 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
             pf = pq.ParquetFile(filepath)
             # Start from resume point if resuming on same file, otherwise from DDP rank
             if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
+                # [Codex] Resume at the next group assigned to this rank. The checkpoint records
+                #         file and group positions, so any unconsumed documents in the old
+                #         in-memory buffer are skipped.
                 base_idx = resume_rg_idx // ddp_world_size
                 base_idx += 1  # advance by 1 so we don't repeat data after resuming
                 rg_idx = base_idx * ddp_world_size + ddp_rank
@@ -62,6 +67,8 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
                 rg_idx = ddp_rank
             while rg_idx < pf.num_row_groups:
                 rg = pf.read_row_group(rg_idx)
+                # [Codex] Convert one column to Python strings per row group. Smaller tokenizer
+                #         batches bound the working set passed to each parallel encoding call.
                 batch = rg.column('text').to_pylist()
                 for i in range(0, len(batch), tokenizer_batch_size):
                     yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
@@ -95,6 +102,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
 
+    # [Codex] Store T+1 IDs to produce T next-token pairs. The extra ID supplies the final target
+    #         without needing to read a separate row or insert a dummy label.
     row_capacity = T + 1
     batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
     bos_token = tokenizer.get_bos_token_id()
@@ -104,11 +113,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch
         doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+        # [Codex] Prepend a document boundary once per document. Batch encoding amortizes calls
+        #         into the tokenizer, while more threads compete with other training processes for
+        #         CPU time.
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
 
-    # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
+    # [Codex] Build rows on the CPU and reuse flat buffers for both inputs and targets. Their views
+    #         identify two regions of one transfer. Reuse also means callers that retain a batch
+    #         across next() calls must clone it first.
     # This gives us contiguous views and a single HtoD transfer
     use_cuda = device == "cuda"
     row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
@@ -129,7 +143,9 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
                 remaining = row_capacity - pos
 
-                # Find largest doc that fits entirely
+                # [Codex] Each placement scans the document buffer for the longest complete fit. A
+                #         larger buffer offers more choices and can reduce cropping, but increases
+                #         tokenization up front and Python work per scan.
                 best_idx = -1
                 best_len = 0
                 for i, doc in enumerate(doc_buffer):
@@ -144,19 +160,24 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
                 else:
-                    # No doc fits - crop shortest in buffer to fill remaining and minimize waste
+                    # [Codex] Cropping the shortest remaining document minimizes the number
+                    #         discarded in this placement. The unused tail is lost. Every position
+                    #         in the fixed-size row still contributes to training.
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
-        # Copy to pinned CPU buffer, then single HtoD transfer
+        # [Codex] For a row [a,b,c,d], train on inputs [a,b,c] and targets [b,c,d]. Copying each
+        #         slice into a dense region removes the one-token stride gap between neighboring
+        #         rows.
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
 
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
-        # Single HtoD copy into persistent GPU buffer and yield
+        # [Codex] Submit one copy for both arrays. The asynchronous flag follows use_cuda above.
+        #         Actual overlap with computation depends on the source memory and backend.
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, state_dict
 

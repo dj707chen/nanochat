@@ -39,18 +39,23 @@ def _patch_missing_keys(model_data, model_config):
         log0(f"Patching missing x0_lambdas in model data to 0.0")
 
 def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
+    # [Codex] All workers hold the same model weights after synchronization. Only rank zero writes
+    #         that large shared file, avoiding duplicate disk traffic and conflicting writes.
     if rank == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
         # Save the model state parameters
         model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
         torch.save(model_data, model_path)
         logger.info(f"Saved model parameters to: {model_path}")
-        # Save the metadata dict as json
+        # [Codex] Architecture and run settings are small enough for JSON. These values let the
+        #         loader reconstruct compatible tensor shapes before assigning the saved weights.
         meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta_data, f, indent=2)
         logger.info(f"Saved metadata to: {meta_path}")
-    # Note that optimizer state is sharded across ranks, so each rank must save its own.
+    # [Codex] Optimizer moments can be partitioned across workers. Save one file per rank for
+    #         training resumes. An inference-only checkpoint can omit these large auxiliary
+    #         tensors.
     if optimizer_data is not None:
         os.makedirs(checkpoint_dir, exist_ok=True)
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
@@ -62,6 +67,8 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
     model_data = torch.load(model_path, map_location=device)
     # Load the optimizer state if requested
+    # [Codex] Only load the optimizer when continuing training. Skipping these tensors saves both
+    #         read bandwidth and the memory needed to hold the moment buffers.
     optimizer_data = None
     if load_optimizer:
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
@@ -84,7 +91,8 @@ def build_model(checkpoint_dir, step, device, phase):
     assert phase in ["train", "eval"], f"Invalid phase: {phase}"
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, step, device, load_optimizer=False)
     if device.type in {"cpu", "mps"}:
-        # Convert bfloat16 tensors to float for CPU inference
+        # [Codex] Promote bfloat16 weights when loading onto CPU or MPS. A float32 copy occupies
+        #         twice as many bytes per element but works with the default Mac computation dtype.
         model_data = {
             k: v.float() if v.dtype == torch.bfloat16 else v
             for k, v in model_data.items()
@@ -96,11 +104,16 @@ def build_model(checkpoint_dir, step, device, phase):
     log0(f"Building model with config: {model_config_kwargs}")
     model_config = GPTConfig(**model_config_kwargs)
     _patch_missing_keys(model_data, model_config)
+    # [Codex] Construct shapes on meta without allocating a second full set of initialized weights.
+    #         Materialize storage on the requested device and rebuild nonpersistent rotary buffers
+    #         before loading.
     with torch.device("meta"):
         model = GPT(model_config)
     # Load the model state
     model.to_empty(device=device)
     model.init_weights() # note: this is dumb, but we need to init the rotary embeddings. TODO: fix model re-init
+    # [Codex] assign=True attaches the checkpoint tensors to the module. Construct an optimizer
+    #         after this assignment so it references the restored parameters.
     model.load_state_dict(model_data, strict=True, assign=True)
     # Put the model in the right training phase / mode
     if phase == "eval":
@@ -109,13 +122,16 @@ def build_model(checkpoint_dir, step, device, phase):
         model.train()
     # Load the Tokenizer
     tokenizer = get_tokenizer()
-    # Sanity check: compatibility between model and tokenizer
+    # [Codex] Vocabulary size catches incompatible dimensions. The tokenizer must also have the
+    #         original ID ordering because every embedding row and output score is indexed by that
+    #         ordering.
     assert tokenizer.get_vocab_size() == model_config_kwargs["vocab_size"], f"Tokenizer vocab size {tokenizer.get_vocab_size()} does not match model config vocab size {model_config_kwargs['vocab_size']}"
     return model, tokenizer, meta_data
 
 
 def find_largest_model(checkpoints_dir):
-    # attempt to guess the model tag: take the biggest model available
+    # [Codex] Numeric depth wins over lexical sort, so d12 outranks d8. Pass a tag explicitly when
+    #         several experiments share a directory to avoid an unintended larger model.
     model_tags = [f for f in os.listdir(checkpoints_dir) if os.path.isdir(os.path.join(checkpoints_dir, f))]
     if not model_tags:
         raise FileNotFoundError(f"No checkpoints found in {checkpoints_dir}")
@@ -135,6 +151,8 @@ def find_largest_model(checkpoints_dir):
 
 
 def find_last_step(checkpoint_dir):
+    # [Codex] Use filenames to locate the most recent training update. This avoids opening
+    #         potentially large checkpoint files just to read their metadata.
     # Look into checkpoint_dir and find model_<step>.pt with the highest step
     checkpoint_files = [f for f in os.listdir(checkpoint_dir) if re.search(r'model_(\d+)\.pt$', f)]
     if not checkpoint_files:
@@ -161,6 +179,8 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     return model, tokenizer, meta_data
 
 def load_model(source, *args, **kwargs):
+    # [Codex] Training stages can have the same step number and tag. Select the source directory
+    #         first so a base completion and a fine-tuned reply load the intended weights.
     model_dir = {
         "base": "base_checkpoints",
         "sft": "chatsft_checkpoints",
@@ -171,6 +191,8 @@ def load_model(source, *args, **kwargs):
     return load_model_from_dir(checkpoints_dir, *args, **kwargs)
 
 def load_optimizer_state(source, device, rank, model_tag=None, step=None):
+    # [Codex] A warm start needs only this rank's shard. Reading it separately lets SFT keep its
+    #         own learning rates while reusing the pretraining moments.
     """Load just the optimizer shard for a given rank, without re-loading the model."""
     model_dir = {
         "base": "base_checkpoints",

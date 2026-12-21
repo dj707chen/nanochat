@@ -46,6 +46,8 @@ def place_eval_bundle(file_path):
     """Unzip eval_bundle.zip and place it in the base directory."""
     base_dir = get_base_dir()
     eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
+    # [Codex] Unpack away from the destination first. Moving the completed directory into place
+    #         keeps other evaluation workers from loading half-extracted task files.
     with tempfile.TemporaryDirectory() as tmpdir:
         with zipfile.ZipFile(file_path, 'r') as zip_ref:
             zip_ref.extractall(tmpdir)
@@ -61,7 +63,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     """
     base_dir = get_base_dir()
     eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
-    # Download the eval bundle if needed
+    # [Codex] The benchmark download is shared by all ranks and reused across evaluations. It is
+    #         needed only when CORE is requested.
     if not os.path.exists(eval_bundle_dir):
         download_file_with_lock(EVAL_BUNDLE_URL, "eval_bundle.zip", postprocess_fn=place_eval_bundle)
 
@@ -73,7 +76,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         config = yaml.safe_load(f)
     tasks = config['icl_tasks']
 
-    # Load random baseline values
+    # [Codex] Tasks differ in how often guessing succeeds. Read their chance accuracies once so
+    #         scores can later be put on a common zero-to-one reference scale.
     random_baselines = {}
     with open(eval_meta_data, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
@@ -88,6 +92,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     for task in tasks:
         start_time = time.time()
         label = task['label']
+        # [Codex] A few-shot prompt spends some of its context on solved demonstrations. More
+        #         demonstrations increase sequence length and the cost of each attention layer.
         task_meta = {
             'task_type': task['icl_task_type'],
             'dataset_uri': task['dataset_uri'],
@@ -100,7 +106,9 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         with open(data_path, 'r', encoding='utf-8') as f:
             data = [json.loads(line.strip()) for line in f]
 
-        # Shuffle for consistent subsampling when using max_per_task
+        # [Codex] Shuffle with a fixed seed before taking a small test set. This saves model passes
+        #         while preserving comparable examples between runs. The entire JSON file was still
+        #         read above.
         shuffle_rng = random.Random(1337)
         shuffle_rng.shuffle(data)
         if max_per_task > 0:
@@ -109,11 +117,16 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         accuracy = evaluate_task(model, tokenizer, data, device, task_meta)
         results[label] = accuracy
         random_baseline = random_baselines[label]
+        # [Codex] The metadata stores percentages. Convert to a fraction so chance maps to zero and
+        #         perfect accuracy maps to one. Below-chance predictions can produce a negative
+        #         score.
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
         centered_results[label] = centered_result
         elapsed = time.time() - start_time
         print0(f"accuracy: {accuracy:.4f} | centered: {centered_result:.4f} | time: {elapsed:.2f}s")
 
+    # [Codex] Weight each task equally. A benchmark with many examples therefore influences the
+    #         final mean as much as one with fewer examples.
     core_metric = sum(centered_results.values()) / len(centered_results)
     out = {
         "results": results,
@@ -137,6 +150,8 @@ def main():
     args = parser.parse_args()
 
     # Parse evaluation modes
+    # [Codex] Select only the work requested. Sampling decodes sequentially, BPB scores known
+    #         tokens in parallel and CORE additionally needs its own benchmark data.
     eval_modes = set(mode.strip() for mode in args.eval.split(','))
     valid_modes = {'core', 'bpb', 'sample'}
     invalid = eval_modes - valid_modes
@@ -147,6 +162,8 @@ def main():
     device_type = autodetect_device_type() if args.device_type == '' else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
     # Load model and tokenizer
+    # [Codex] Restore the configuration and tokenizer used for the selected checkpoint. The saved
+    #         sequence length determines how many tokens fit in each row during BPB scoring.
     model, tokenizer, meta = load_model("base", device, phase="eval", model_tag=args.model_tag, step=args.step)
     sequence_len = meta["model_config"]["sequence_len"]
     token_bytes = get_token_bytes(device=device)
@@ -168,6 +185,9 @@ def main():
         print0("Model Samples")
         print0("="*80)
         if ddp_rank == 0:
+            # [Codex] Greedy decoding removes sampling noise from these qualitative comparisons.
+            #         Each prefix is encoded separately and the cache grows with the prompt and
+            #         generated IDs.
             prompts = [
                 "The capital of France is",
                 "The chemical symbol of gold is",
@@ -188,6 +208,9 @@ def main():
                 samples.append(sample_str)
 
             print0("\nUnconditioned samples:")
+            # [Codex] A lone beginning-of-sequence marker provides no topic. Batch several
+            #         independent random continuations to share the prefill work and exercise the
+            #         cached one-token path.
             tokens = tokenizer("", prepend="<|bos|>")
             uncond, _ = engine.generate_batch(tokens, num_samples=8, max_tokens=128, temperature=1.0)
             for sample in uncond:
@@ -201,6 +224,9 @@ def main():
         print0("\n" + "="*80)
         print0("BPB Evaluation")
         print0("="*80)
+        # [Codex] Compute the number of full batches across all workers. The budget applies
+        #         separately to train and validation. Give the evaluator at least one complete
+        #         batch for a finite score.
         tokens_per_step = args.device_batch_size * sequence_len * ddp_world_size
         if args.split_tokens % tokens_per_step != 0:
             # Adjust to nearest multiple
@@ -222,6 +248,8 @@ def main():
         core_results = evaluate_core(model, tokenizer, device, max_per_task=args.max_per_task)
 
         # Write CSV output
+        # [Codex] Only rank zero writes the table after the workers have combined their scores.
+        #         Keep raw accuracy beside its chance-adjusted value for interpretation.
         if ddp_rank == 0:
             base_dir = get_base_dir()
             output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")

@@ -34,12 +34,16 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
 
     # Run the evaluation
     num_passed, total = 0, 0
+    # [Codex] Split questions across ranks. A worker handles all candidate answers for its prompt
+    #         so those samples can share the engine's single prefill.
     for i in range(ddp_rank, num_problems, ddp_world_size):
         conversation = task_object[i]
 
         # Tokenize the prompt
         encoded_prompt = tokenizer.render_for_completion(conversation)
         # Get the completions
+        # [Codex] Each additional sample needs its own growing cache. Increasing the token cap also
+        #         raises memory reserved per sample and can lengthen the sequential decode loop.
         results, _ = engine.generate_batch(
             encoded_prompt,
             num_samples=num_samples,
@@ -48,6 +52,8 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
             top_k=top_k,
         )
         # Decode the completions as text
+        # [Codex] Discard the prompt before grading. The question counts as passed if any candidate
+        #         works, so always compare scores with the same number of attempts.
         prefix_length = len(encoded_prompt)
         completions = [tokenizer.decode(result_tokens[prefix_length:]) for result_tokens in results]
         # Evaluate success criteria
@@ -65,6 +71,8 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
     print()
 
     # Aggregate results across all ranks
+    # [Codex] A partial final group can leave ranks with different totals. Sum counts before
+    #         dividing so each problem carries equal weight.
     if ddp:
         num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
         total_tensor = torch.tensor([total], dtype=torch.long, device=device)
@@ -92,6 +100,8 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 
     # We'll process batches of independent problems at a time because there is no sampling needed
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
+    # [Codex] Keep the last incomplete batch. Distribute whole batches here because a categorical
+    #         prediction needs just one model call for many unrelated prompts.
     ceil_div = lambda x, y: -(-x // y)
     num_batches = ceil_div(num_problems, batch_size)
 
@@ -104,12 +114,17 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
         # Prepare the batch of problems. They might all be of different length, so we pad/collate them.
         conversations = [task_object[ii] for ii in range(i0, i1)]
         prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
+        # [Codex] Right-pad for one dense forward pass. Save the last real position in each row
+        #         before padding so the answer is read from the correct prefix. A long outlier
+        #         increases work for the entire batch.
         max_length = max(len(ids) for ids in prompt_ids)
         answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
         padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
         prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
 
         # Get the logits for the whole batch of conversations in parallel (efficiency win here)
+        # [Codex] All answer options are single tokens. One forward pass supplies every candidate
+        #         score, with no need for autograd or a sampling loop.
         with torch.no_grad():
             logits = model(prompt_ids) # (B, T, V)
 
@@ -122,6 +137,9 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
             letters = conversation['letters']
             letter_ids = []
             for letter in letters:
+                # [Codex] Cache the mapping from letter to ID. A multi-token option would require
+                #         scoring a sequence, so fail here if this shortcut cannot represent the
+                #         available choices.
                 if not letter in letter_to_id_cache:
                     encoded_letter = tokenizer.encode(letter)
                     assert len(encoded_letter) == 1, "Each letter must be a single token"
@@ -129,6 +147,8 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
                 letter_ids.append(letter_to_id_cache[letter])
             # focus logits just down to the answer position and the available letters of the answer
             answer_pos = answer_time_positions[idx]
+            # [Codex] Compare only the allowed letters at the actual end of this question. Softmax
+            #         would preserve their order, making argmax on the raw scores sufficient.
             focus_logits = logits[idx, answer_pos, letter_ids]
             # get the argmax letter (the predicted answer)
             argmax_letter_id = focus_logits.argmax(dim=-1).item()
@@ -157,6 +177,8 @@ def run_chat_eval(task_name, model, tokenizer, engine,
                    batch_size=1, num_samples=1, max_new_tokens=512, temperature=0.0, top_k=50,
                    max_problems=None):
     # Create the evaluation object
+    # [Codex] Defer loading datasets until their task is selected. The task's evaluation type
+    #         determines whether to generate an answer or score a set of letters.
     task_module = {
         'HumanEval': HumanEval,
         'MMLU': partial(MMLU, subset="all", split="test"),
@@ -195,6 +217,8 @@ if __name__ == "__main__":
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 
+    # [Codex] Keep the loaded model resident while iterating over benchmarks. Reuse its tokenizer
+    #         so the role markers and candidate IDs stay consistent.
     model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
     engine = Engine(model, tokenizer)
 
@@ -227,6 +251,8 @@ if __name__ == "__main__":
 
     # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
     # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
+    # [Codex] Compute the aggregate only for a complete suite. Center each task at its guessing
+    #         baseline before averaging to give each task equal influence.
     all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
     if all_tasks_were_evaluated:
         centered_mean = 0

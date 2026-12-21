@@ -10,6 +10,8 @@ from tasks.common import Task, load_hub_dataset
 
 def extract_imports(prompt):
     """Extract import statements from the beginning of a code block."""
+    # [Codex] Recover leading dependency lines that a generated solution might omit. This scans
+    #         only the prompt prefix and does not attempt to parse all legal Python import syntax.
     imports = []
     for line in prompt.split('\n'):
         stripped = line.strip()
@@ -33,6 +35,8 @@ def extract_program(completion):
     """
     # Try to find markdown code blocks (```python or just ```)
     # Match ```python\n...\n``` or ```\n...\n```
+    # [Codex] DOTALL lets one match span the body of a function. findall collects all matching
+    #         blocks even though this evaluator uses only the first one.
     pattern = r'```(?:python)?\s*\n(.*?)\n```'
     matches = re.findall(pattern, completion, re.DOTALL)
 
@@ -59,6 +63,9 @@ class HumanEval(Task):
 
     def get_example(self, index):
         """ Get a single problem from the dataset. """
+        # [Codex] Keep the specification, reference implementation and grading code separate. The
+        #         generator needs the user turn, while the tests and expected function name stay
+        #         with the evaluator.
         row = self.ds[index]
         prompt = row['prompt'] # prompts in HumanEval are the beginning of the program
         solution = row['canonical_solution'] # the correct continuation of the program
@@ -83,6 +90,9 @@ class HumanEval(Task):
         # the completion will usually contain the whole function
         # but not always with the needed imports, so we manually append them
         completion_code = extract_program(completion)
+        # [Codex] Assemble the candidate and the benchmark's check function into one program.
+        #         Calling check on the named function tests behavior, so different correct
+        #         implementations can pass.
         program = (
             imports
             + "\n\n"
@@ -92,6 +102,9 @@ class HumanEval(Task):
             + "\n"
             + f"check({conversation['entry_point']})"
         )
+        # [Codex] Each grading call starts a separate process and can wait up to its timeout. The
+        #         execution guards are limited. Run untrusted model output only in an isolated
+        #         environment.
         result = execute_code(program)
         success = result.success
         return success

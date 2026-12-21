@@ -32,6 +32,8 @@ from tasks.smoltalk import SmolTalk
 
 # -----------------------------------------------------------------------------
 # CLI arguments
+# [Codex] Model selection and dataset sampling are separate decisions. Changing the mixture alters
+#         which replies are learned while preserving the architecture of the loaded checkpoint.
 parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the model")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -69,6 +71,8 @@ user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
 
 # Compute init
+# [Codex] The primary process reports progress. Every worker still builds its own token batches and
+#         participates in gradient synchronization.
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0
@@ -91,6 +95,8 @@ if not HAS_FA3:
     print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
 
 # Load the model and tokenizer
+# [Codex] Keep the base tokenizer and learned representations. Fine-tuning changes which targets
+#         count toward the next-token objective and how conversations are formatted.
 model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
@@ -114,10 +120,14 @@ for name, fallback, source in [
     else:
         print0(f"Using {name}={arg_val}")
 
+# [Codex] Fixed-size packed rows let repeated training steps reuse a compiled graph. Retain the
+#         original module for variable-length chat generation and serialization.
 orig_model = model
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
+# [Codex] Count all positions for the compute budget, including user tokens and padding. Only a
+#         subset of those positions will contribute to the gradient.
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
 world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
 assert args.total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({args.total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
@@ -139,6 +149,9 @@ base_dir = get_base_dir()
 if args.load_optimizer:
     optimizer_data = load_optimizer_state("base", device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
     if optimizer_data is not None:
+        # [Codex] load_state_dict restores optimizer settings as well as historical gradients.
+        #         Preserve the SFT rates across the load so the final low pretraining rate does not
+        #         determine this stage.
         base_lrs = [group["lr"] for group in optimizer.param_groups]
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
@@ -159,6 +172,8 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
+# [Codex] Repeating a task increases its sampling weight in the mixture and the number of examples
+#         in an epoch. Validation uses independent splits and its own sample counts.
 train_tasks = [
     SmolTalk(split="train"), # 460K rows of general conversations
     *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
@@ -195,6 +210,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     bos_token = tokenizer.get_bos_token_id()
 
     # Conversation buffer: list of (token_ids, loss_mask) tuples
+    # [Codex] Separate fetching from consumption. Prefetching an example puts it in the candidate
+    #         pool, but the schedule should advance only once the packer actually chooses it.
     conv_buffer = []
     cursor = ddp_rank  # Each rank processes different conversations (for fetching)
     consumed = ddp_rank  # Track actual consumption separately from buffering
@@ -203,6 +220,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
 
     def refill_buffer():
         nonlocal cursor, epoch
+        # [Codex] More candidates improve the chance of filling the remaining space. They also
+        #         require extra tokenization, host memory and a longer search per placement.
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
             ids, mask = tokenizer.render_conversation(conversation)
@@ -229,6 +248,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
                 remaining = row_capacity - len(row)
 
                 # Find largest conversation that fits entirely
+                # [Codex] Prefer the longest complete conversation that fits. The same slice of
+                #         loss flags must accompany its IDs as the example moves into a packed row.
                 best_idx = -1
                 best_len = 0
                 for i, (conv, _) in enumerate(conv_buffer):
@@ -246,6 +267,9 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
                 else:
                     # No conversation fits - pad the remainder instead of cropping
                     # This ensures we never discard any tokens
+                    # [Codex] Padding preserves complete replies but still occupies attention
+                    #         positions. If the entire buffer is too long even for an empty row, no
+                    #         example is consumed and no target in that row receives supervision.
                     content_len = len(row)
                     row.extend([bos_token] * remaining)  # Pad with BOS tokens
                     mask_row.extend([0] * remaining)
@@ -261,6 +285,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             mask_rows.append(mask_row[:row_capacity])
 
         # Stopping condition to respect num_iterations, if given
+        # [Codex] Count batches yielded by the generator. Prefetch and gradient accumulation mean
+        #         this counter can advance independently of the optimizer's step variable.
         it += 1
         if 0 < args.num_iterations <= it and split == "train":
             last_step = True
@@ -277,6 +303,9 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
                 last_step = True
 
         # Build tensors
+        # [Codex] Allocate one rectangular CPU batch. Pinning can enable asynchronous CUDA
+        #         transfers. The dense input and target slices have a one-position offset for
+        #         next-token prediction.
         use_cuda = device_type == "cuda"
         batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
         inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
@@ -287,6 +316,9 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
         # with targets (shifted by 1). Unmasked positions get -1 (ignore_index).
         mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
         mask_targets = mask_tensor[:, 1:].to(device=device)
+        # [Codex] A masked position can still supply context to later queries. Only its direct
+        #         cross-entropy term is removed. The model can learn to use the prompt through
+        #         gradients from the reply.
         targets[mask_targets == 0] = -1
 
         # Mask out padding positions in targets (set to -1 = ignore_index)
@@ -305,6 +337,8 @@ progress = 0 # will go from 0 to 1 over the course of the epoch
 # Same shape as base_train but uses progress (0→1) instead of absolute step counts,
 # because SFT doesn't always know num_iterations in advance (dataset-driven stopping).
 def get_lr_multiplier(progress):
+    # [Codex] Use progress through the packed data so the warmup and decay can run even when
+    #         different conversation lengths make the number of optimizer steps uncertain.
     if progress < args.warmup_ratio:
         return (progress + 1e-8) / args.warmup_ratio
     elif progress <= 1.0 - args.warmdown_ratio:
@@ -331,12 +365,16 @@ while True:
     flops_so_far = num_flops_per_token * args.total_batch_size * step
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
+    # [Codex] A worker that runs out of data must signal all peers. Otherwise one may stop while
+    #         another waits inside the optimizer's distributed gradient reduction.
     if ddp:
         last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
         dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
         last_step = bool(last_step_tensor.item())
 
     # once in a while: evaluate the val bpb (all ranks participate)
+    # [Codex] The final validation runs even if periodic evaluation is disabled. Its token budget
+    #         still determines the number of forward passes.
     if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         model.eval()
         val_loader = build_val_loader()
@@ -366,6 +404,8 @@ while True:
             'GSM8K': 0.0, 'HumanEval': 0.0,
         }
         task_results = {}
+        # [Codex] Limit generated examples separately. Grading a letter can take one prompt pass,
+        #         while math and coding tasks can require hundreds of successive decode steps.
         for task_name in all_tasks:
             limit = args.chatcore_max_cat if task_name in categorical_tasks else args.chatcore_max_sample
             max_problems = None if limit < 0 else limit  # -1 means no limit
@@ -389,6 +429,8 @@ while True:
         model.train()
 
     # save checkpoint at the end of the run (all ranks participate so each saves its optimizer shard)
+    # [Codex] Save the resulting model under the chat stage. Separating directories lets inference
+    #         choose between two sets of weights with the same architecture and tag.
     if last_step:
         output_dirname = args.model_tag if args.model_tag else f"d{depth}" # e.g. d12
         checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
@@ -423,6 +465,8 @@ while True:
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
+        # [Codex] Each microbatch loss averages its supervised tokens. Dividing before backward
+        #         gives microbatches equal influence even if their mask densities differ.
         loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
@@ -440,6 +484,8 @@ while True:
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
     if scaler is not None:
+        # [Codex] Workers must agree on whether an overflow makes this update unusable. Sharing the
+        #         maximum flag prevents different replicas from applying different updates.
         scaler.unscale_(optimizer)
         if is_ddp_initialized():
             for v in scaler._found_inf_per_device(optimizer).values():
@@ -447,6 +493,8 @@ while True:
         scaler.step(optimizer)
         scaler.update()
     else:
+        # [Codex] Apply one update after the last microbatch. Clearing gradients afterward prevents
+        #         one optimizer step from leaking into the next.
         optimizer.step()
     model.zero_grad(set_to_none=True)
     synchronize()
@@ -461,6 +509,8 @@ while True:
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss.item() # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
     pct_done = 100 * progress
+    # [Codex] This rate counts all processed positions. Heavy padding can produce high reported
+    #         token throughput with few actual assistant targets per second.
     tok_per_sec = int(args.total_batch_size / dt)
     flops_per_sec = num_flops_per_token * args.total_batch_size / dt
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)

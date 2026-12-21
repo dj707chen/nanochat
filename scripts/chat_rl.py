@@ -29,6 +29,9 @@ from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
 # CLI arguments
+# [Codex] A step groups several problems and several candidate solutions per problem. More
+#         solutions give a better comparison within each group but add autoregressive decoding
+#         work.
 parser = argparse.ArgumentParser(description="Reinforcement learning on GSM8K")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -71,6 +74,8 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
 
 # Init model and tokenizer
+# [Codex] Begin with a model that can already follow chat formatting. The engine and the optimizer
+#         refer to the same weights, so the next round of sampling reflects the latest update.
 model, tokenizer, meta = load_model("sft", device, phase="eval", model_tag=args.model_tag, step=args.model_step)
 engine = Engine(model, tokenizer) # for sampling rollouts
 
@@ -82,6 +87,9 @@ val_task = GSM8K(subset="main", split="test")
 num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs
 print0(f"Calculated number of steps: {num_steps}")
 
+# [Codex] Treat sampled token IDs as observations. Saving a backward graph through each decode step
+#         would be expensive. Later we recompute log probabilities for the complete sequences in
+#         parallel.
 @torch.no_grad()
 def get_batch():
     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
@@ -93,6 +101,8 @@ def get_batch():
 
         # Tokenize the conversation, deleting the last Assistant message and priming the Assistant for a completion instead
         # (i.e. keep the <|assistant_start|>, but delete everything after it)
+        # [Codex] Remove the reference solution before encoding. Remember the boundary so the
+        #         reward function grades only the generated part of each row.
         tokens = tokenizer.render_for_completion(conversation)
         prefix_length = len(tokens)
 
@@ -100,8 +110,12 @@ def get_batch():
         model.eval() # ensure the model is in eval mode
         generated_token_sequences = []
         masks = []
+        # [Codex] Bound cache memory by generating a few rows at a time. This integer division
+        #         assumes the requested sample count is a multiple of the device batch size.
         num_sampling_steps = args.num_samples // args.device_batch_size # go sequentially to prevent OOMs
         for sampling_step in range(num_sampling_steps):
+            # [Codex] Vary the seed across chunks so a repeated prompt can yield different
+            #         solutions instead of replaying the same batch of samples.
             seed = hash((step, example_idx, sampling_step)) & 0x7FFFFFFF # positive half of int32
             generated_token_sequences_batch, masks_batch = engine.generate_batch(
                 tokens,
@@ -126,6 +140,9 @@ def get_batch():
             rewards.append(reward)
 
         # Pad the sequences so that their lengths (in time) match
+        # [Codex] Pad to this problem's longest completion. Padding makes the batch rectangular and
+        #         consumes compute. Appending zeros to the masks prevents padded positions from
+        #         affecting the objective.
         max_length = max(len(seq) for seq in generated_token_sequences)
         padded_generated_token_sequences = [seq + [assistant_end] * (max_length - len(seq)) for seq in generated_token_sequences]
         padded_masks = [mask + [0] * (max_length - len(mask)) for mask in masks]
@@ -133,6 +150,9 @@ def get_batch():
         ids = torch.tensor(padded_generated_token_sequences, dtype=torch.long, device=device)
         mask_ids = torch.tensor(padded_masks, dtype=torch.long, device=device)
         # Generate autoregressive inputs and targets to the Transformer
+        # [Codex] Inputs and targets overlap in the original IDs. Clone the shifted slice before
+        #         replacing ignored targets so those writes cannot corrupt the prompt in the input
+        #         view.
         inputs = ids[:, :-1]
         targets = ids[:, 1:].clone() # clone to avoid in-place modification:
         targets[mask_ids[:, 1:] == 0] = -1 # <-- inplace modification right here. -1 is the ignore index
@@ -140,6 +160,8 @@ def get_batch():
         # So we will (correctly) end up not training on the prompt tokens, or the tool use forced tokens.
         rewards = torch.tensor(rewards, dtype=torch.float, device=device)
         # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
+        # [Codex] Compare each solution with the others for the same problem. If all rewards are
+        #         equal, every advantage is zero and this group contributes no policy gradient.
         mu = rewards.mean()
         advantages = rewards - mu
         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
@@ -161,6 +183,8 @@ def run_gsm8k_eval(task, tokenizer, engine,
     Because the evaluation can take a while, this function will yield records one by one.
     """
     max_examples = min(max_examples, len(task)) if max_examples is not None else len(task)
+    # [Codex] Divide the held-out questions by rank. Yielding one record at a time lets a caller
+    #         count successes without retaining all generated text.
     for idx in range(ddp_rank, max_examples, ddp_world_size):
         conversation = task[idx]
         tokens = tokenizer.render_for_completion(conversation)
@@ -202,6 +226,8 @@ optimizer = model.setup_optimizer(
 )
 
 # Set the initial learning rate as a fraction of the base learning rate
+# [Codex] Start conservatively when shifting from imitation to reward optimization. Preserve the
+#         adjusted starting rate so the linear schedule can refer back to it.
 for group in optimizer.param_groups:
     group["lr"] = group["lr"] * args.init_lr_frac
     group["initial_lr"] = group["lr"]
@@ -227,6 +253,8 @@ for step in range(num_steps):
         passk = torch.zeros(args.device_batch_size, device=device) # pass@k for k=1..device_batch_size
         records_iter = run_gsm8k_eval(val_task, tokenizer, engine, num_samples=args.device_batch_size, max_examples=args.eval_examples, temperature=1.0)
         records = list(records_iter) # collect all records
+        # [Codex] Reuse one group of outcomes for all k. Count the problem once if any of the first
+        #         k attempts succeeded, then combine numerator and denominator across workers.
         for k in range(1, args.device_batch_size + 1):
             passk[k - 1] = sum(any(o["is_correct"] for o in r["outcomes"][:k]) for r in records)
         num_records = torch.tensor(len(records), dtype=torch.long, device=device)
@@ -245,6 +273,8 @@ for step in range(num_steps):
     # Forward/Backward on rollouts over multiple examples in the dataset
     rewards_list = []
     sequence_lengths = []
+    # [Codex] Each problem contributes multiple backward passes to one update. Keeping the weights
+    #         fixed until the end means the gradients score samples from the same policy.
     for example_step in range(examples_per_rank):
         # Get one batch corresponding to one example in the training dataset
         sequences_all, inputs_all, targets_all, rewards_all, advantages_all = next(batch_iterator)
@@ -261,10 +291,18 @@ for step in range(num_steps):
             rewards = rewards_all[b0:b1]
             advantages = advantages_all[b0:b1]
             # Calculate log probabilities. Note that the loss calculates NLL = -logp, so we negate
+            # [Codex] Cross-entropy gives negative log probability. Negate it and restore [B,T] so
+            #         one scalar advantage can weight every model-chosen token in the corresponding
+            #         row.
             logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
+            # [Codex] Positive advantage increases the incentive to repeat a sampled response.
+            #         Negative advantage pushes the other way. The mask excludes both the prompt
+            #         and forced tool results.
             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
             # normalize by the number of valid tokens, number of passes, and examples_per_rank
+            # [Codex] Count valid tokens in this pass. The floor of one leaves an entirely masked
+            #         pass with a zero objective instead of a division by zero.
             num_valid = (targets >= 0).sum().clamp(min=1)
             pg_obj = pg_obj / (num_valid * num_passes * examples_per_rank)
             # Note, there is no need to add PPO ratio+clip because we are on policy
@@ -279,6 +317,8 @@ for step in range(num_steps):
     # A bunch of logging for how the rollouts went this step
     mean_reward = sum(rewards_list) / len(rewards_list)
     mean_sequence_length = sum(sequence_lengths) / len(sequence_lengths)
+    # [Codex] Reduce short summaries for logging instead of transferring sequences across devices.
+    #         Each rank contributes an equal number of training problems.
     if ddp: # aggregate across ranks
         mean_reward_tensor = torch.tensor(mean_reward, dtype=torch.float, device=device)
         mean_sequence_length_tensor = torch.tensor(mean_sequence_length, dtype=torch.float, device=device)
@@ -297,6 +337,9 @@ for step in range(num_steps):
     lrm = get_lr_multiplier(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
+    # [Codex] The optimizer consumes the accumulated gradients from every local example and
+    #         combines them across workers. Only then can the next rollout group use new
+    #         parameters.
     optimizer.step()
     model.zero_grad(set_to_none=True)
     wandb_run.log({
@@ -305,6 +348,8 @@ for step in range(num_steps):
     })
 
     # Master process saves the model once in a while. Skip first step. Save last step.
+    # [Codex] Save one copy of the policy at the requested interval. Omitting the optimizer moments
+    #         reduces disk usage but this file alone cannot reproduce the full optimizer state.
     if master_process and ((step > 0 and step % args.save_every == 0) or step == num_steps - 1):
         base_dir = get_base_dir()
         depth = model.config.n_layer

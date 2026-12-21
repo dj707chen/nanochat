@@ -10,6 +10,9 @@ from nanochat.common import compute_init, autodetect_device_type
 from nanochat.engine import Engine
 from nanochat.checkpoint_manager import load_model
 
+# [Codex] Choose a checkpoint stage and a decoding rule independently. A chat checkpoint has
+#         learned the role markers used below. A base model was trained on plain document
+#         continuations.
 parser = argparse.ArgumentParser(description='Chat with the model')
 parser.add_argument('-i', '--source', type=str, default="sft", help="Source of the model: sft|rl")
 parser.add_argument('-g', '--model-tag', type=str, default=None, help='Model tag to load')
@@ -22,11 +25,15 @@ args = parser.parse_args()
 
 # Init the model and tokenizer
 
+# [Codex] Place the weights once and reuse them across turns. Keeping them resident avoids loading
+#         the checkpoint for every user message.
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
 
 # Special tokens for the chat state machine
+# [Codex] Resolve the conversation delimiters once. Inserting the same IDs as supervised
+#         fine-tuning tells the model which speaker is expected to generate the next token.
 bos = tokenizer.get_bos_token_id()
 user_start, user_end = tokenizer.encode_special("<|user_start|>"), tokenizer.encode_special("<|user_end|>")
 assistant_start, assistant_end = tokenizer.encode_special("<|assistant_start|>"), tokenizer.encode_special("<|assistant_end|>")
@@ -40,6 +47,8 @@ print("Type 'quit' or 'exit' to end the conversation")
 print("Type 'clear' to start a new conversation")
 print("-" * 50)
 
+# [Codex] Keep the dialogue as token IDs across turns. This avoids re-encoding previous text. Each
+#         new call to the engine still prefills the entire accumulated prompt.
 conversation_tokens = [bos]
 
 while True:
@@ -60,6 +69,8 @@ while True:
         print("Goodbye!")
         break
 
+    # [Codex] Starting a fresh history shortens the next prefill and releases earlier conversation
+    #         IDs. The model weights stay loaded.
     if user_input.lower() == 'clear':
         conversation_tokens = [bos]
         print("Conversation cleared.")
@@ -68,19 +79,26 @@ while True:
     if not user_input:
         continue
 
-    # Add User message to the conversation
+    # [Codex] Encode the user's message as ordinary text between explicit role markers. The
+    #         assistant start marker is the last prompt ID, so its logits predict the first answer
+    #         token.
     conversation_tokens.append(user_start)
     conversation_tokens.extend(tokenizer.encode(user_input))
     conversation_tokens.append(user_end)
 
     # Kick off the assistant
     conversation_tokens.append(assistant_start)
+    # [Codex] The token limit bounds the decode loop and determines the extra KV capacity reserved
+    #         per row. A positive temperature enables sampling among the top-k scores.
     generate_kwargs = {
         "num_samples": 1,
         "max_tokens": 256,
         "temperature": args.temperature,
         "top_k": args.top_k,
     }
+    # [Codex] Stream one column at a time to display the first token promptly. Frequent decoding
+    #         and terminal flushes add overhead, and one token may represent only part of a Unicode
+    #         character.
     response_tokens = []
     print("\nAssistant: ", end="", flush=True)
     for token_column, token_masks in engine.generate(conversation_tokens, **generate_kwargs):
@@ -89,8 +107,8 @@ while True:
         token_text = tokenizer.decode([token])
         print(token_text, end="", flush=True)
     print()
-    # we have to ensure that the assistant end token is the last token
-    # so even if generation ends due to max tokens, we have to append it to the end
+    # [Codex] If the length limit ended the answer, insert the missing boundary before appending
+    #         history. The next user turn then has the same structure as a training conversation.
     if response_tokens[-1] != assistant_end:
         response_tokens.append(assistant_end)
     conversation_tokens.extend(response_tokens)

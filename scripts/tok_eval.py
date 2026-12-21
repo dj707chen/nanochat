@@ -6,6 +6,9 @@ from nanochat.tokenizer import get_tokenizer, RustBPETokenizer
 from nanochat.dataset import parquets_iter_batched
 
 # Random text I got from a random website this morning
+# [Codex] These literal samples are input data. Even changing whitespace in the code or math
+#         strings changes the token counts. Different scripts and punctuation stress different
+#         learned merges.
 news_text = r"""
 (Washington, D.C., July 9, 2025)- Yesterday, Mexico’s National Service of Agro-Alimentary Health, Safety, and Quality (SENASICA) reported a new case of New World Screwworm (NWS) in Ixhuatlan de Madero, Veracruz in Mexico, which is approximately 160 miles northward of the current sterile fly dispersal grid, on the eastern side of the country and 370 miles south of the U.S./Mexico border. This new northward detection comes approximately two months after northern detections were reported in Oaxaca and Veracruz, less than 700 miles away from the U.S. border, which triggered the closure of our ports to Mexican cattle, bison, and horses on May 11, 2025.
 
@@ -144,6 +147,8 @@ Photosynthesis is a photochemical energy transduction process in which light-har
 """.strip()
 
 # The tokenizer was trained on data from earlier shards, so it has seen this data
+# [Codex] Sample one row group from each split to bound evaluation time. Reuse the same joined
+#         strings across tokenizers so the byte counts stay comparable.
 train_docs = next(parquets_iter_batched(split="train"))
 train_text = "\n".join(train_docs)
 val_docs = next(parquets_iter_batched(split="val"))
@@ -164,6 +169,8 @@ if val_text:
 tokenizer_results = {}
 vocab_sizes = {}
 
+# [Codex] Load each vocabulary once. A larger vocabulary can compress text into fewer positions,
+#         but also increases the size of the model's embedding and output matrices.
 for tokenizer_name in ["gpt2", "gpt4", "ours"]:
 
     if tokenizer_name == "gpt2":
@@ -177,6 +184,9 @@ for tokenizer_name in ["gpt2", "gpt4", "ours"]:
     tokenizer_results[tokenizer_name] = {}
 
     for name, text in all_text:
+        # [Codex] Verify exact reconstruction before crediting a shorter representation. Count
+        #         UTF-8 bytes to make the compression ratio meaningful for multibyte characters
+        #         too.
         encoded = tokenizer.encode(text)
         decoded = tokenizer.decode(encoded)
         assert decoded == text
@@ -208,6 +218,8 @@ def print_comparison(baseline_name, baseline_results, ours_results, all_text):
     print(f"{'':10} {'':8} {'Tokens':<7} {'Ratio':<7} {'Tokens':<7} {'Ratio':<7} {'Diff %':<12}")
     print("-" * 95)
 
+    # [Codex] Compare counts on the same text. A positive relative difference means fewer token
+    #         positions, which reduces pairwise attention work for a fixed passage.
     for name, text in all_text:
         baseline_data = baseline_results[name]
         ours_data = ours_results[name]

@@ -22,6 +22,8 @@ from nanochat.checkpoint_manager import load_model
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
+# [Codex] The calculator runs synchronously in the generation loop. Bound the wait for a malformed
+#         expression so one row does not indefinitely delay the rest of the batch.
 @contextmanager
 def timeout(duration, formula):
     def timeout_handler(signum, frame):
@@ -48,7 +50,9 @@ def use_calculator(expr):
     Evaluate a Python expression safely.
     Supports both math expressions and string operations like .count()
     """
-    # Remove commas from numbers
+    # [Codex] Normalize thousands separators before testing the limited calculator syntax. The
+    #         checks and alarm below reduce accidental misuse. They do not isolate arbitrary Python
+    #         code.
     expr = expr.replace(",", "")
 
     # Check if it's a pure math expression (old behavior)
@@ -95,7 +99,9 @@ class KVCache:
         self.n_layers = num_layers
         self.n_heads = num_heads
         self.head_dim = head_dim
-        # Pre-allocate cache tensors: (n_layers, B, T, H, D)
+        # [Codex] Reserve one key and one value per layer, sequence, position and K/V head. Fixed
+        #         capacity avoids concatenating the prefix at every step. Both arrays together cost
+        #         2*layers*B*T*heads*head_dim elements.
         self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         # Current sequence length per batch element (FA3 needs int32)
@@ -105,6 +111,8 @@ class KVCache:
 
     def reset(self):
         """Reset cache to empty state."""
+        # [Codex] Invalidate old slots by rewinding the length. Future calls overwrite them before
+        #         reading, so reset need not zero the large K and V arrays.
         self.cache_seqlens.zero_()
         self.prev_embedding = None
 
@@ -128,6 +136,9 @@ class KVCache:
         assert self.get_pos() == 0, "Cannot prefill a non-empty KV cache"
         assert self.n_layers == other.n_layers and self.n_heads == other.n_heads and self.head_dim == other.head_dim
         assert self.max_seq_len >= other.max_seq_len
+        # [Codex] Broadcast a single prefilled prefix into the destination rows. Each row gets
+        #         independent storage for its future tokens. Copying the prompt once per sample
+        #         avoids rerunning the Transformer for every identical prompt.
         other_pos = other.get_pos()
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
@@ -141,9 +152,14 @@ class KVCache:
 def sample_next_token(logits, rng, temperature=1.0, top_k=None):
     """Sample a single next token from given logits of shape (B, vocab_size). Returns (B, 1)."""
     assert temperature >= 0.0, "temperature must be non-negative"
+    # [Codex] Temperature zero chooses the maximum directly. Softmax preserves the ordering, so
+    #         there is no need to form probabilities or draw a random sample in this case.
     if temperature == 0.0:
         return torch.argmax(logits, dim=-1, keepdim=True)
     if top_k is not None and top_k > 0:
+        # [Codex] Find the k highest scores first. Normalization and sampling then operate on only
+        #         k candidates. gather maps the sampled position in this shortlist back to a
+        #         vocabulary ID.
         k = min(top_k, logits.size(-1))
         vals, idx = torch.topk(logits, k, dim=-1)
         vals = vals / temperature
@@ -151,6 +167,9 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
         choice = torch.multinomial(probs, num_samples=1, generator=rng)
         return idx.gather(1, choice)
     else:
+        # [Codex] The unrestricted path samples from the whole vocabulary. Lower positive
+        #         temperature magnifies score differences and concentrates mass on a smaller set of
+        #         likely tokens.
         logits = logits / temperature
         probs = F.softmax(logits, dim=-1)
         return torch.multinomial(probs, num_samples=1, generator=rng)
@@ -158,7 +177,9 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
 # -----------------------------------------------------------------------------
 
 class RowState:
-    # Per-row state tracking during generation
+    # [Codex] Batched decoding advances all rows one token at a time. Each row can nevertheless be
+    #         inside a different tool call. A deque keeps insertion and removal of forced IDs
+    #         cheap.
     def __init__(self, current_tokens=None):
         self.current_tokens = current_tokens or [] # Current token sequence for this row
         self.forced_tokens = deque() # Queue of tokens to force inject
@@ -179,6 +200,8 @@ class Engine:
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE
+        # [Codex] Keep the sampling stream separate from parameter initialization and use the
+        #         device that owns the logits so sampling can run there.
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
 
@@ -191,7 +214,8 @@ class Engine:
         assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
         bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
 
-        # 1) Run a batch 1 prefill of the prompt tokens
+        # [Codex] Prefill computes every prompt position in parallel. The final distribution is
+        #         shared by all requested completions until their first sampled IDs diverge.
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
         kv_cache_prefill = KVCache(
@@ -203,9 +227,11 @@ class Engine:
         )
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
         logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
-        logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
+        logits = logits[:, -1, :].expand(num_samples, -1)  # [Codex] expand shares storage for the initial scores.
 
-        # 2) Replicate the KV cache for each sample/row
+        # [Codex] Reserve room for the prompt and new tokens. Increasing either the generation
+        #         limit or sample count increases peak cache memory even when the model stops
+        #         early.
         kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
         kv_cache_decode = KVCache(
             batch_size=num_samples,
@@ -226,19 +252,26 @@ class Engine:
             # Stop condition: we've reached max tokens
             if max_tokens is not None and num_generated >= max_tokens:
                 break
-            # Stop condition: all rows are completed
+            # [Codex] Stop when the longest row finishes. Completed rows still occupy batch slots
+            #         while others continue, so widely varying completion lengths can waste
+            #         computation.
             if all(state.completed for state in row_states):
                 break
 
             # Sample the next token for each row
             next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
+            # [Codex] One device-to-host read supplies the Python control flow for all rows. It may
+            #         synchronize the accelerator, but avoids a separate item() call for each
+            #         sample.
             sampled_tokens = next_ids[:, 0].tolist()
 
             # Process each row: choose the next token, update state, optional tool use
             token_column = [] # contains the next token id along each row
             token_masks = [] # contains the mask (was it sampled (1) or forced (0)?) along each row
             for i, state in enumerate(row_states):
-                # Select the next token in this row
+                # [Codex] A tool result takes precedence over sampling. Mark forced tokens with
+                #         zero so policy training can use them as context without rewarding the
+                #         model for producing them.
                 is_forced = len(state.forced_tokens) > 0 # are there tokens waiting to be forced in deque?
                 token_masks.append(0 if is_forced else 1) # mask is 0 if forced, 1 if sampled
                 next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
@@ -248,7 +281,9 @@ class Engine:
                 # On <|assistant_end|> or <|bos|>, mark the row as completed
                 if next_token == assistant_end or next_token == bos:
                     state.completed = True
-                # Handle tool logic
+                # [Codex] Collect IDs until a closing marker arrives. Decode and evaluate the
+                #         complete expression once, then feed the result back through the same
+                #         cache one token at a time.
                 if next_token == python_start:
                     state.in_python_block = True
                     state.python_expr_tokens = []
@@ -270,7 +305,8 @@ class Engine:
             yield token_column, token_masks
             num_generated += 1
 
-            # Prepare logits for next iteration
+            # [Codex] A [B,1] input projects only the latest token. The cached keys and values
+            #         supply the history that would otherwise be recomputed by GPT.generate.
             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)
             logits = self.model.forward(ids, kv_cache=kv_cache_decode)[:, -1, :]  # (B, vocab_size)
 
@@ -282,6 +318,9 @@ class Engine:
         """
         assistant_end = self.tokenizer.encode_special("<|assistant_end|>")
         bos = self.tokenizer.get_bos_token_id()
+        # [Codex] Accumulate only the portion through each row's first stop marker. Prompt IDs have
+        #         zero mask entries, and the caller can slice them off using the original prompt
+        #         length.
         results = [tokens.copy() for _ in range(num_samples)]
         masks = [[0] * len(tokens) for _ in range(num_samples)]
         completed = [False] * num_samples
@@ -315,7 +354,8 @@ if __name__ == "__main__":
     kwargs = dict(max_tokens=64, temperature=0.0)
     # set the starting prompt
     prompt_tokens = tokenizer.encode("The chemical formula of water is", prepend=bos_token_id)
-    # generate the reference sequence using the model.generate() function
+    # [Codex] Compare greedy token IDs to remove sampling noise. These timers synchronize CUDA and
+    #         include decoding and terminal output, so they measure more than kernel time.
     generated_tokens = []
     torch.cuda.synchronize()
     t0 = time.time()

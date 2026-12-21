@@ -38,6 +38,9 @@ print_banner()
 
 # -----------------------------------------------------------------------------
 # CLI arguments
+# [Codex] Architecture flags determine the shape and memory cost of a single forward pass. The
+#         training horizon determines how often it runs. Reducing iterations alone cannot make an
+#         oversized batch fit in memory.
 parser = argparse.ArgumentParser(description="Pretrain base model")
 # Logging
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
@@ -51,6 +54,8 @@ parser.add_argument("--depth", type=int, default=20, help="depth of the Transfor
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
+# [Codex] The trainer sends this pattern to GPT._compute_window_sizes. S uses a quarter of the
+#         context rounded up to a multiple of 128. L allows the full training prefix.
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
@@ -82,9 +87,13 @@ user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
+# [Codex] On one Mac the world size is one. Under torchrun each worker gets a distinct rank and
+#         CUDA device. Only the primary worker should write shared logs.
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
+# [Codex] The timing and peak memory helpers below use CUDA counters. On CPU and MPS a printed zero
+#         for peak memory does not imply that the model used no memory.
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
@@ -100,6 +109,8 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 
 # Flash Attention status
+# [Codex] The fast CUDA kernel and PyTorch fallback implement the same causal lookup. A short
+#         window only reduces arithmetic when the backend can skip work outside that window.
 from nanochat.flash_attention import USE_FA3
 using_fa3 = USE_FA3
 if using_fa3:
@@ -118,6 +129,8 @@ else:
 
 # -----------------------------------------------------------------------------
 # Tokenizer will be useful for evaluation and also we need the vocab size to init the model
+# [Codex] Read the vocabulary before allocating either end of the network. The token count sets the
+#         number of embedding rows and output logits. Byte lengths are used only for evaluation.
 tokenizer = get_tokenizer()
 token_bytes = get_token_bytes(device=device)
 vocab_size = tokenizer.get_vocab_size()
@@ -130,6 +143,8 @@ def build_model_meta(depth):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
+    # [Codex] Depth also controls width. Rounding up preserves whole heads. Doubling width roughly
+    #         quadruples the cost of the dense block matrices at fixed sequence length.
     base_dim = depth * args.aspect_ratio
     model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
     num_heads = model_dim // args.head_dim
@@ -138,6 +153,9 @@ def build_model_meta(depth):
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
     )
+    # [Codex] A meta tensor carries dimensions and dtype without storage. This lets the scaling
+    #         calculations below inspect even the reference model without allocating its weights on
+    #         the accelerator.
     with torch.device("meta"):
         model_meta = GPT(config)
     return model_meta
@@ -147,6 +165,8 @@ model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtyp
 model_config = model.config
 model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
+# [Codex] Allocate directly on the training device, then fill every parameter and derived buffer.
+#         Running a forward pass between these two calls would read uninitialized values.
 model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
 model.init_weights() # 3) All tensors get initialized
 
@@ -155,6 +175,9 @@ base_dir = get_base_dir()
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = args.resume_from_step != -1
+# [Codex] Restore the parameters before constructing the optimizer. Its references must point at
+#         the newly assigned tensors. Later blocks also restore moments, data position and loop
+#         counters.
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
@@ -174,6 +197,9 @@ if args.fp8:
         # from torchao.float8 import Float8LinearConfig, convert_to_float8_training
         import torch.nn as nn
 
+        # [Codex] FP8 adds scale reductions, casts and sometimes layout copies. Only sufficiently
+        #         large aligned matrix multiplies are candidates to recover those costs on
+        #         supported GPUs.
         # Filter: dims must be divisible by 16 (FP8 hardware requirement) large enough
         def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
             if not isinstance(mod, nn.Linear):
@@ -202,6 +228,9 @@ def disable_fp8(model):
     import torch.nn as nn
 
     # Find all Float8Linear modules and their locations
+    # [Codex] Swap just the wrappers for variable-length evaluation. Shared Parameter objects avoid
+    #         duplicating weights, and finally restores training layers even when evaluation
+    #         raises.
     fp8_locations = []  # list of (parent_module, attr_name, fp8_module)
     for name, module in model.named_modules():
         if 'Float8' in type(module).__name__:
@@ -242,6 +271,9 @@ def disable_fp8(model):
 # -----------------------------------------------------------------------------
 # Compile the model
 
+# [Codex] Training repeats the same input shape, so compilation can amortize graph construction and
+#         fuse operations over many steps. Keep the original module for prompts of varying length
+#         and for checkpoints without compiler-specific names.
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 
@@ -262,6 +294,8 @@ print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 # We've already initialized the model so we have Params. Optimal Tokens is now simply target-param-data-ratio * Params
 def get_scaling_params(m):
     # As for which params to use exactly, transformer matrices + lm_head gives cleanest scaling laws (see dev/LOG.md Jan 27, 2026)
+    # [Codex] Count the blocks and output projection for this scaling rule. An embedding table can
+    #         have many parameters even though each token reads just a single row.
     params_counts = m.num_scaling_params()
     scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
     return scaling_params
@@ -277,6 +311,9 @@ B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empiricall
 # We follow the Power Lines paper (Bopt ∝ D^0.383), ref: https://arxiv.org/abs/2505.13738
 # The optimal batch size grows as approximately D^0.383, so e.g. if D doubles from d12 to d24, B should grow by 2^0.383 ≈ 1.3x.
 total_batch_size = args.total_batch_size # user-provided override is possible
+# [Codex] This is a global batch in token predictions. The per-device batch separately controls
+#         activation memory. A larger global batch can require multiple passes before a single
+#         update.
 if total_batch_size == -1:
     batch_size_ratio = target_tokens / D_REF
     predicted_batch_size = B_REF * batch_size_ratio ** 0.383
@@ -305,6 +342,8 @@ if weight_decay_scaled != args.weight_decay:
 
 # -----------------------------------------------------------------------------
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
+# [Codex] Build the optimizer once so running moments survive across updates. The batch-based
+#         factors here combine with the width-based rates inside GPT.setup_optimizer.
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
@@ -321,6 +360,8 @@ if resuming:
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
+# [Codex] Scaling the loss before backward helps small float16 gradients survive rounding. Unscale
+#         before the update. The default Mac float32 path avoids that extra work.
 scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
@@ -328,6 +369,8 @@ if scaler is not None:
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
+# [Codex] Training resumes a long-lived stream. Construct a new validation stream for every
+#         evaluation so successive checkpoints see the same held-out prefix.
 train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
@@ -337,6 +380,8 @@ x, y, dataloader_state_dict = next(train_loader) # kick off load of the very fir
 
 # num_iterations: either it is given, or from target flops, or from target data:param ratio (in that order)
 assert args.num_iterations > 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
+# [Codex] Decide the number of optimizer updates once. A FLOP budget is converted using estimated
+#         work per token, so actual wall time still depends on hardware and kernel efficiency.
 if args.num_iterations > 0:
     # Override num_iterations to a specific value if given
     num_iterations = args.num_iterations
@@ -358,6 +403,8 @@ print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
 def get_lr_multiplier(it):
+    # [Codex] Warm up to avoid an abrupt first update, then taper the rate toward the end. An
+    #         experiment shorter than the warmup would spend every step on the rising part.
     warmup_iters = args.warmup_steps
     warmdown_iters = round(args.warmdown_ratio * num_iterations)
     if it < warmup_iters:
@@ -371,6 +418,8 @@ def get_lr_multiplier(it):
 # Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
 def get_muon_momentum(it):
     warmdown_iters = round(args.warmdown_ratio * num_iterations)
+    # [Codex] Momentum controls how strongly past matrix gradients influence the current update.
+    #         Short runs finish during this 400-step ramp, before the later warmdown branch.
     warmdown_start = num_iterations - warmdown_iters
     if it < 400:
         frac = it / 400
@@ -404,6 +453,9 @@ else:
     total_training_time = loop_state["total_training_time"]
 
 # Figure out the needed gradient accumulation micro-steps to reach the desired total batch size per step
+# [Codex] A microbatch holds B*T predictions per worker. Averaging across workers and accumulating
+#         across passes produces one global update without keeping every activation in memory at
+#         once.
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
 world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
 assert total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
@@ -414,6 +466,8 @@ print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {
 
 # Go!
 while True:
+    # [Codex] The loop revisits the boundary after the last update so validation and saving use the
+    #         final weights. The break below prevents an extra backward pass at this boundary.
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
 
@@ -421,6 +475,8 @@ while True:
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         model.eval()
         val_loader = build_val_loader()
+        # [Codex] Round the requested token budget down to complete distributed batches. Fewer than
+        #         one batch yields no scored bytes and an infinite BPB result.
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         with disable_fp8(model):
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
@@ -439,6 +495,8 @@ while True:
     # use the original uncompiled model because the inputs keep changing shape
     # disable FP8 for evaluation to use BF16 for more consistent/accurate results
     results = {}
+    # [Codex] CORE measures downstream tasks and may cost many variable-length passes. All ranks
+    #         help with separate examples. A nonpositive interval skips it even at the end.
     if args.core_metric_every > 0 and (last_step or (step > 0 and step % args.core_metric_every == 0)):
         model.eval()
         with disable_fp8(orig_model):
@@ -454,6 +512,8 @@ while True:
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
+    # [Codex] Only one process generates sample text. Decoding has a sequential dependency between
+    #         tokens and can stall workers at the next collective if run too frequently.
     if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
         model.eval()
         prompts = [
@@ -474,6 +534,8 @@ while True:
         model.train()
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
+    # [Codex] Saving incurs device transfers and disk I/O. Only rank zero writes the shared weights
+    #         and metadata, while every worker writes its part of the optimizer state.
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
         save_checkpoint(
             checkpoint_dir,
@@ -508,18 +570,28 @@ while True:
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
+        # [Codex] The loader already shifted y by one token. A single causal forward pass produces
+        #         B*T next-token predictions and reduces their cross-entropies to one
+        #         differentiable loss.
         loss = model(x, y)
         train_loss = loss.detach() # for logging
-        loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
+        loss = loss / grad_accum_steps  # [Codex] Equal-size microbatch means must be averaged because backward adds gradients.
         if scaler is not None:
             scaler.scale(loss).backward()
         else:
+            # [Codex] Autograd follows the chain rule from the loss through the vocabulary head,
+            #         residual paths and attention into each learned weight. It fills .grad without
+            #         changing those weights.
             loss.backward()
+        # [Codex] The loader reuses its device buffers. Fetch only after backward has finished
+        #         consuming this batch. Host tokenization can then overlap queued accelerator work.
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
     muon_weight_decay = get_weight_decay(step)
+    # [Codex] Use each group's original rate so the multiplier expresses an absolute schedule.
+    #         Repeatedly multiplying the last step's rate would shrink it cumulatively.
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
@@ -536,7 +608,11 @@ while True:
         scaler.step(optimizer)
         scaler.update()
     else:
+        # [Codex] Apply the accumulated gradients once. Muon updates block matrices and AdamW
+        #         updates the remaining parameter groups, including embeddings and stream scalars.
         optimizer.step()
+    # [Codex] Clear gradient references after the update so the next backward starts fresh. This
+    #         avoids writing zeros into every gradient buffer.
     model.zero_grad(set_to_none=True)
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
     synchronize()
@@ -545,10 +621,16 @@ while True:
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)
+    # [Codex] Smooth the last microbatch loss for display. This detached running average has no
+    #         path back into the optimizer. Correcting for its initial zero matters most in early
+    #         steps.
     ema_beta = 0.9 # EMA decay factor for some smoothing just for nicer logging
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
     pct_done = 100 * step / num_iterations
+    # [Codex] Throughput counts all workers and all accumulation passes. MFU compares estimated
+    #         arithmetic per second with aggregate hardware peak. Neither metric measures language
+    #         quality.
     tok_per_sec = int(total_batch_size / dt)
     flops_per_sec = num_flops_per_token * total_batch_size / dt
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
@@ -586,6 +668,8 @@ while True:
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
     # it spends ~500ms scanning for cycles quite frequently, just to end up cleaning up very few tiny objects each time.
     # So we manually manage and help it out here
+    # [Codex] Avoid frequent cycle scans of long-lived objects. Freezing after setup reduces
+    #         pauses, with occasional explicit collection for cycles created later in a long run.
     if first_step_of_run:
         gc.collect() # manually collect a lot of garbage from setup
         gc.freeze() # immediately freeze all currently surviving objects and exclude them from GC

@@ -22,12 +22,17 @@ from nanochat.engine import KVCache
 
 def set_impl(impl):
     """Set the implementation override ('fa3', 'sdpa', or None for auto) and re-resolve USE_FA3."""
+    # [Codex] The wrapper reads a cached backend choice. Recompute that choice after changing the
+    #         override so one process can exercise both implementations on identical data.
     fa_module._override_impl = impl
     fa_module.USE_FA3 = fa_module._resolve_use_fa3()
 
 
 def run_both_impls(fn):
     """Run a function with both FA3 and SDPA, return both outputs."""
+    # [Codex] Each call reuses the input tensors captured by fn. This doubles the forward work for
+    #         a comparison, and lets us attribute differences to the backend instead of fresh
+    #         random inputs.
     set_impl('fa3')
     out_fa3 = fn()
     set_impl('sdpa')
@@ -38,6 +43,9 @@ def run_both_impls(fn):
 
 def assert_close(t1, t2, name, atol=1e-2, rtol=1e-2):
     """Assert two tensors are close, with helpful error message."""
+    # [Codex] A different reduction order can change the last few bits. Use combined absolute and
+    #         relative tolerances. Reading diagnostics with item() synchronizes the GPU, so this is
+    #         unsuitable for timing.
     max_diff = (t1 - t2).abs().max().item()
     mean_diff = (t1 - t2).abs().mean().item()
     assert torch.allclose(t1, t2, atol=atol, rtol=rtol), \
@@ -57,6 +65,8 @@ class TestFA3VsSDPA:
 
     def test_basic_causal(self):
         """Basic causal attention."""
+        # [Codex] Give each backend the same [batch, time, heads, features] tensors. The window
+        #         covers the whole sequence, so each query can read through its own position.
         B, T, H, D = 2, 64, 4, 32
         q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -71,6 +81,8 @@ class TestFA3VsSDPA:
 
     def test_full_context(self):
         """Full context (window_size=-1)."""
+        # [Codex] The negative window bounds disable the local limit. Causality still hides future
+        #         positions. This exercises a different way to request the same attention pattern.
         B, T, H, D = 2, 128, 4, 32
         q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -85,6 +97,8 @@ class TestFA3VsSDPA:
 
     def test_sliding_window(self):
         """Sliding window attention."""
+        # [Codex] Make the sequence longer than the window so late queries actually lose access to
+        #         early keys. A dense fallback can still spend memory constructing a full mask.
         B, T, H, D = 2, 128, 4, 32
         window = 32
         q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -100,6 +114,8 @@ class TestFA3VsSDPA:
 
     def test_gqa(self):
         """Group Query Attention (fewer KV heads than Q heads)."""
+        # [Codex] Four query heads share each key/value head. With the same head width, the input K
+        #         and V tensors take one quarter of the space needed for eight independent pairs.
         B, T, D = 2, 64, 32
         n_heads = 8
         n_kv_heads = 2
@@ -117,6 +133,8 @@ class TestFA3VsSDPA:
 
     def test_larger_model(self):
         """Larger dimensions closer to real model."""
+        # [Codex] More heads and longer sequences exercise different kernel shapes. Doubling T
+        #         quadruples the number of query/key pairs per head for full attention.
         B, T, H, D = 4, 256, 12, 64
         q = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -139,6 +157,8 @@ class TestFA3VsSDPA:
         v = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
+            # [Codex] Cache writes happen in place. Start each implementation with its own empty
+            #         buffers so the second run cannot reuse the first run's prompt.
             k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             cache_seqlens = torch.zeros(B, dtype=torch.int32, device=self.DEVICE)
@@ -157,6 +177,8 @@ class TestFA3VsSDPA:
         B, T_max, H, D = 2, 64, 4, 32
         T_prefill = 16
 
+        # [Codex] Simulate a prompt that has already been processed. Only the new token needs a
+        #         query, but its answer depends on both the stored prefix and its own K and V.
         k_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v_init = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
         q_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -186,6 +208,9 @@ class TestFA3VsSDPA:
         When window < Tk, FA3 only attends to the last (window+1) tokens,
         but SDPA was attending to all cached tokens.
         """
+        # [Codex] A one-token query still has a position in the full sequence. Its local window
+        #         must line up with the end of the filled prefix, regardless of unused cache
+        #         capacity.
         B, T_max, H, D = 2, 64, 4, 32
         T_prefill = 32  # Enough tokens to exceed window
         window = 8      # Window SMALLER than cache size
@@ -221,10 +246,15 @@ class TestFA3VsSDPA:
         v_data = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
         def run():
+            # [Codex] Clone the leaves for each run. PyTorch adds gradients into .grad, so sharing
+            #         leaves would make the second result include the first backward pass.
             q = q_data.clone().requires_grad_(True)
             k = k_data.clone().requires_grad_(True)
             v = v_data.clone().requires_grad_(True)
             y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
+            # [Codex] Summing makes a scalar whose derivative with respect to every output entry is
+            #         one. Backpropagate that same signal through both kernels and compare all
+            #         three input gradients.
             loss = y.sum()
             loss.backward()
             return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
@@ -254,6 +284,8 @@ class TestFA3VsSDPA:
 class TestSDPAOnly:
     """Test SDPA fallback works correctly. Runs on any device."""
 
+    # [Codex] Keep the fallback checks runnable on a CPU. The shorter float32 examples limit memory
+    #         use on machines without a CUDA device.
     DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
     DTYPE = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
@@ -265,6 +297,8 @@ class TestSDPAOnly:
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
+        # [Codex] Verify that the wrapper restores the public axis order after attention. Shape and
+        #         NaN checks catch basic failures even when no second kernel is available.
         y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
 
         assert y.shape == (B, T, H, D)
@@ -279,6 +313,9 @@ class TestSDPAOnly:
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
         v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE, requires_grad=True)
 
+        # [Codex] The sum exercises autograd with no vocabulary projection or training data. A
+        #         detached Q, K or V would receive no gradient even if the forward shapes looked
+        #         correct.
         y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
         loss = y.sum()
         loss.backward()
@@ -307,6 +344,8 @@ class TestSDPAOnly:
         k = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
+        # [Codex] The attention call writes K and V. The caller advances the shared position after
+        #         the layer has used the old offset, just as the final layer does in the model.
         y = flash_attn.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v,
             cache_seqlens=cache.cache_seqlens,
@@ -322,6 +361,8 @@ class TestSDPAOnly:
         k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
+        # [Codex] Reuse the same buffers. A one-token return and a one-position advance check that
+        #         we appended a token without reprocessing the prompt as queries.
         y_single = flash_attn.flash_attn_with_kvcache(
             q_single, k_cache, v_cache, k=k_single, v=v_single,
             cache_seqlens=cache.cache_seqlens,
@@ -340,6 +381,8 @@ class TestSDPAOnly:
 class TestOverrideMechanism:
     """Test that the override mechanism works correctly."""
 
+    # [Codex] These tests exercise backend selection alone. No attention tensors or kernel launches
+    #         are needed to check the flags.
     @pytest.mark.skipif(not HAS_FA3, reason="FA3 required")
     def test_override_fa3(self):
         """Test that override='fa3' uses FA3."""
@@ -359,6 +402,8 @@ class TestOverrideMechanism:
         assert fa_module.USE_FA3 == HAS_FA3
 
 
+# [Codex] Direct execution reports the available hardware before launching the test suite.
+#         Importing the file for pytest collection skips this entry point.
 if __name__ == "__main__":
     print(f"PyTorch version: {torch.__version__}")
     print(f"CUDA available: {torch.cuda.is_available()}")

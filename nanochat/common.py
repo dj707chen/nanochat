@@ -15,6 +15,9 @@ from filelock import FileLock
 # Override with NANOCHAT_DTYPE env var: "bfloat16", "float16", "float32"
 _DTYPE_MAP = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 def _detect_compute_dtype():
+    # [Codex] Resolve precision once before constructing model and cache tensors. Fewer bytes per
+    #         element can save bandwidth, but the available matrix kernels and numerical range
+    #         depend on the device.
     env = os.environ.get("NANOCHAT_DTYPE")
     if env is not None:
         return _DTYPE_MAP[env], f"set via NANOCHAT_DTYPE={env}"
@@ -24,8 +27,8 @@ def _detect_compute_dtype():
         capability = torch.cuda.get_device_capability()
         if capability >= (8, 0):
             return torch.bfloat16, f"auto-detected: CUDA SM {capability[0]}{capability[1]} (bf16 supported)"
-        # fp16 training requires GradScaler (not yet implemented), so fall back to fp32.
-        # Users can still force fp16 via NANOCHAT_DTYPE=float16 if they know what they're doing.
+        # [Codex] Prefer float32 on older CUDA devices. Opting into float16 also requires a trainer
+        #         that scales gradients to protect small values from underflow.
         return torch.float32, f"auto-detected: CUDA SM {capability[0]}{capability[1]} (pre-Ampere, bf16 not supported, using fp32)"
     # Note: MPS on recent macOS also handles bf16 fine, opt in via NANOCHAT_DTYPE=bfloat16
     return torch.float32, "auto-detected: no CUDA (CPU/MPS)"
@@ -48,7 +51,8 @@ class ColoredFormatter(logging.Formatter):
         levelname = record.levelname
         if levelname in self.COLORS:
             record.levelname = f"{self.COLORS[levelname]}{self.BOLD}{levelname}{self.RESET}"
-        # Format the message
+        # [Codex] Only format messages that reach this handler. Keeping presentation here avoids
+        #         repeated string manipulation at each training call site.
         message = super().format(record)
         # Add color to specific parts of the message
         if levelname == 'INFO':
@@ -69,7 +73,9 @@ setup_default_logging()
 logger = logging.getLogger(__name__)
 
 def get_base_dir():
-    # co-locate nanochat intermediates with other cached data in ~/.cache (by default)
+    # [Codex] All stages look here for data, vocabulary and checkpoints. A shared directory lets
+    #         later processes reuse downloads. A separate directory isolates an experiment's token
+    #         IDs and weights.
     if os.environ.get("NANOCHAT_BASE_DIR"):
         nanochat_dir = os.environ.get("NANOCHAT_BASE_DIR")
     else:
@@ -88,6 +94,8 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
     file_path = os.path.join(base_dir, filename)
     lock_path = file_path + ".lock"
 
+    # [Codex] A cache hit avoids even taking the lock. On a miss another rank may finish the
+    #         request while we wait, so check a second time inside the critical section.
     if os.path.exists(file_path):
         return file_path
 
@@ -99,7 +107,8 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
         if os.path.exists(file_path):
             return file_path
 
-        # Download the content as bytes
+        # [Codex] This helper buffers the entire response before writing it. Use the streaming
+        #         dataset downloader for large shards to keep peak host memory bounded.
         print(f"Downloading {url}...")
         with urllib.request.urlopen(url) as response:
             content = response.read() # bytes
@@ -116,6 +125,8 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
     return file_path
 
 def print0(s="",**kwargs):
+    # [Codex] Rank zero is the one process designated to print shared progress. Avoid emitting one
+    #         copy per worker, especially inside a frequently executed training loop.
     ddp_rank = int(os.environ.get('RANK', 0))
     if ddp_rank == 0:
         print(s, **kwargs)
@@ -149,6 +160,8 @@ def is_ddp_initialized() -> bool:
     return dist.is_available() and dist.is_initialized()
 
 def get_dist_info():
+    # [Codex] A rank identifies a worker globally. The local rank selects its device on this
+    #         machine. World size determines how many workers contribute to each training update.
     if is_ddp_requested():
         # We rely on torchrun's env to decide if we SHOULD init.
         # (Initialization itself happens in compute init.)
@@ -193,6 +206,9 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
     if device_type == "cuda":
         torch.set_float32_matmul_precision("high") # uses tf32 instead of fp32 for matmuls, see https://docs.pytorch.org/docs/stable/generated/torch.set_float32_matmul_precision.html
 
+    # [Codex] Torchrun provides the ranks. Bind each process to its own GPU before initializing
+    #         collective communication. The startup barrier keeps early workers from racing ahead
+    #         of their peers.
     # Distributed setup: Distributed Data Parallel (DDP), optional, and requires CUDA
     is_ddp_requested, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     if is_ddp_requested and device_type == "cuda":
@@ -213,6 +229,8 @@ def compute_cleanup():
     if is_ddp_initialized():
         dist.destroy_process_group()
 
+# [Codex] Select this no-op logger once when experiment tracking is disabled. Training can use the
+#         same logging calls without a network request on each step.
 class DummyWandb:
     """Useful if we wish to not use wandb but have all the same signatures"""
     def __init__(self):
@@ -222,7 +240,9 @@ class DummyWandb:
     def finish(self):
         pass
 
-# hardcoded BF16 peak flops for various GPUs
+# [Codex] Peak arithmetic throughput supplies the denominator for model FLOPs utilization. The
+#         device name is matched once during setup. These numbers do not measure a particular
+#         training run.
 # inspired by torchtitan: https://github.com/pytorch/torchtitan/blob/main/torchtitan/tools/utils.py
 # and PR: https://github.com/karpathy/nanochat/pull/147
 def get_peak_flops(device_name: str) -> float:
@@ -283,7 +303,9 @@ def get_peak_bandwidth(device_name: str) -> float:
     is memory-bandwidth-bound, so this is the roofline for tokens/sec (see MBU)."""
     name = device_name.lower()
 
-    # Table order matters: more specific patterns first.
+    # [Codex] Bandwidth measures bytes per second. A small decode batch often spends more time
+    #         reading weights and cached keys than multiplying them. Match specific hardware
+    #         variants before generic names.
     _PEAK_BANDWIDTH_TABLE = (
         # NVIDIA Blackwell (HBM3e)
         (["gb200"], 8.0e12),

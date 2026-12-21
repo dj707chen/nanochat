@@ -1,7 +1,11 @@
 #!/bin/bash
 
+# [Codex] Hold the training compute budget fixed within each group of runs. Larger models spend
+#         more operations per token, so they generally train on fewer tokens at the same budget.
 LABEL="jan26"
 
+# [Codex] These roughly logarithmic steps sample a tenfold range of compute. The nested loops
+#         launch one independent training job for each budget and depth pair.
 FLOPS_BUDGETS=(
     1e18
     2.15e18
@@ -10,10 +14,14 @@ FLOPS_BUDGETS=(
 )
 DEPTHS=(10 12 14 16 18 20)
 
+# [Codex] Choose one worker per available GPU. Increasing worker count raises aggregate throughput
+#         only while data loading and gradient communication keep up.
 NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
 WANDB_RUN="${WANDB_RUN:-scaling_${LABEL}}"
-EVAL_TOKENS=$((100 * 524288))  # ~100M tokens for final eval (default is ~10M)
+EVAL_TOKENS=$((100 * 524288))  # [Codex] 52,428,800 validation tokens per evaluation. More tokens reduce sampling noise at added cost.
 
+# [Codex] Cap OpenMP concurrency per training process. Reuse the virtual environment, pretraining
+#         shards and tokenizer prepared before this sweep.
 export OMP_NUM_THREADS=1
 export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$HOME/.cache/nanochat}"
 source .venv/bin/activate
@@ -31,7 +39,8 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
 }
 
-# Check if a run already exists in results
+# [Codex] Use the leading CSV fields as a completion record. A restart can skip earlier jobs
+#         without scanning their full logs. A partial row with the same prefix can also match.
 run_exists() {
     local flops=$1
     local depth=$2
@@ -57,10 +66,12 @@ for flops in "${FLOPS_BUDGETS[@]}"; do
 
         log "Training d=$d at $flops FLOPs..."
 
-        # Unique tag for this run
+        # [Codex] Separate checkpoints by compute and depth. The label above separates results
+        #         directories, but it is absent from this checkpoint tag.
         TAG="scaling_${flops}_d${d}"
 
-        # Reduce --device-batch-size to avoid OOM at larger depths
+        # [Codex] Reduce simultaneous sequences as the model grows. This trades lower activation
+        #         memory for more gradient accumulation passes at a fixed global batch size.
         if [ $d -ge 28 ]; then
             DEVICE_BATCH_SIZE_ARG="--device-batch-size=8"
         elif [ $d -ge 20 ]; then
@@ -72,9 +83,11 @@ for flops in "${FLOPS_BUDGETS[@]}"; do
         # Record start time
         START_TIME=$(date +%s)
 
-        # Train the model with fixed flops budget
-        # The script will auto-calculate num_iterations to hit target_flops
-        # CORE eval happens once at the end (999999 ensures only final step)
+        # [Codex] Ask the trainer to derive step count from the requested FLOPs and its estimate of
+        #         FLOPs per token. Rounding to whole updates makes the budget approximate.
+        # [Codex] Keep CORE infrequent and skip sample generation. The timer still includes
+        #         ordinary validation, startup and the final checkpoint. Inspect the log if tee
+        #         succeeds but a metric is absent.
         torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- \
             --depth=$d \
             --target-flops=$flops \
@@ -95,9 +108,12 @@ for flops in "${FLOPS_BUDGETS[@]}"; do
         # Extract training stats from the log
         LOG_FILE="$RESULTS_DIR/${TAG}_train.log"
 
-        # Extract detailed parameter counts (for scaling law analysis with different conventions)
-        # Note: the log format is padded, e.g. "wte                     : 25,165,824"
-        # so we grep for "^key " (key at start of line followed by space) to avoid false matches
+        # [Codex] Preserve parameter groups separately. An embedding lookup and a dense matrix can
+        #         store the same number of weights but perform very different amounts of arithmetic
+        #         per token.
+        # [Codex] Match the start of each padded log row and remove thousands separators before
+        #         shell arithmetic. The -P expressions below assume a grep implementation with
+        #         Perl-compatible patterns.
         PARAMS_WTE=$(grep "^wte " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
         PARAMS_VE=$(grep "^value_embeds " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
         PARAMS_LM=$(grep "^lm_head " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
@@ -106,16 +122,21 @@ for flops in "${FLOPS_BUDGETS[@]}"; do
         PARAMS_TOTAL=$(grep "^total " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
 
         NUM_ITERS=$(grep "Calculated number of iterations" "$LOG_FILE" | tail -1 | sed 's/.*: //' | tr -d ',')
-        # Extract actual batch size from log (auto-computed, varies by model size)
+        # [Codex] Read the global token batch, which already includes all ranks and accumulation
+        #         passes. Multiplying by the number of GPUs again would overestimate tokens
+        #         trained.
         BATCH_SIZE=$(grep "Total batch size" "$LOG_FILE" | tail -1 | grep -oP 'Total batch size \K[\d,]+' | tr -d ',')
         TOKENS_TRAINED=$((NUM_ITERS * BATCH_SIZE))
         # Model dim
         MODEL_DIM=$((d * 64))
-        # Val BPB from final eval
+        # [Codex] Use the last held-out measurement so each model is compared at the end of its
+        #         allotted budget, rather than selecting its best intermediate score.
         VAL_BPB=$(grep "Validation bpb:" "$LOG_FILE" | tail -1 | grep -oP '[\d.]+$')
 
         # Extract CORE score from training log (evaluated on final step)
         CORE_SCORE=$(grep "CORE metric:" "$LOG_FILE" | tail -1 | awk '{print $NF}')
+        # [Codex] Treat this fallback as a missing measurement during analysis. A failed log match
+        #         can otherwise look like a valid score of zero.
         if [ -z "$CORE_SCORE" ]; then
             log "WARNING: Could not extract CORE score for d=$d"
             CORE_SCORE="0.0"

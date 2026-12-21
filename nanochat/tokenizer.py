@@ -40,13 +40,17 @@ class RustBPETokenizer:
 
     @classmethod
     def train_from_iterator(cls, text_iterator, vocab_size):
-        # 1) train using rustbpe
+        # [Codex] BPE starts with the 256 byte values and learns merges for frequent neighbors.
+        #         Reserve room for control tokens when budgeting merges. A larger vocabulary
+        #         costs more rows in both the embedding table and the output projection.
         tokenizer = rustbpe.Tokenizer()
-        # the special tokens are inserted later in __init__, we don't train them here
+        # [Codex] This method assigns control IDs after the learned byte sequences below.
         vocab_size_no_special = vocab_size - len(SPECIAL_TOKENS)
         assert vocab_size_no_special >= 256, f"vocab_size_no_special must be at least 256, got {vocab_size_no_special}"
         tokenizer.train_from_iterator(text_iterator, vocab_size_no_special, pattern=SPLIT_PATTERN)
-        # 2) construct the associated tiktoken encoding for inference
+        # [Codex] Transfer the exact split pattern and merge order to the runtime encoder. Reusing
+        #         these learned ranks gives the same token IDs without training the tokenizer on
+        #         each run.
         pattern = tokenizer.get_pattern()
         mergeable_ranks_list = tokenizer.get_mergeable_ranks()
         mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
@@ -62,6 +66,9 @@ class RustBPETokenizer:
 
     @classmethod
     def from_directory(cls, tokenizer_dir):
+        # [Codex] The checkpoint stores weights indexed by token ID. Loading the original merge
+        #         table preserves the meanings of those rows even when another tokenizer has the
+        #         same vocabulary size.
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
         with open(pickle_path, "rb") as f:
             enc = pickle.load(f)
@@ -86,6 +93,8 @@ class RustBPETokenizer:
     def id_to_token(self, id):
         return self.enc.decode([id])
 
+    # [Codex] Conversation rendering repeatedly asks for the same few control IDs. Cache those
+    #         lookups without retaining arbitrary user messages.
     @lru_cache(maxsize=32)
     def encode_special(self, text):
         return self.enc.encode_single_token(text)
@@ -94,7 +103,9 @@ class RustBPETokenizer:
         return self.bos_token_id
 
     def encode(self, text, prepend=None, append=None, num_threads=8):
-        # text can be either a string or a list of strings
+        # [Codex] Resolve optional boundary tokens once per call. Encoding the body as ordinary
+        #         text keeps literal marker-like text separate from control IDs inserted by the
+        #         caller.
 
         if prepend is not None:
             prepend_id = prepend if isinstance(prepend, int) else self.encode_special(prepend)
@@ -104,10 +115,12 @@ class RustBPETokenizer:
         if isinstance(text, str):
             ids = self.enc.encode_ordinary(text)
             if prepend is not None:
-                ids.insert(0, prepend_id) # TODO: slightly inefficient here? :( hmm
+                ids.insert(0, prepend_id)  # [Codex] Front insertion shifts the existing IDs.
             if append is not None:
                 ids.append(append_id)
         elif isinstance(text, list):
+            # [Codex] Batch tokenization can spread CPU work across threads. For one short string
+            #         the single-string path avoids the coordination cost.
             ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
             if prepend is not None:
                 for ids_row in ids:
@@ -144,7 +157,8 @@ class RustBPETokenizer:
         - ids: list[int] is a list of token ids of this rendered conversation
         - mask: list[int] of same length, mask = 1 for tokens that the Assistant is expected to train on.
         """
-        # ids, masks that we will return and a helper function to help build them up.
+        # [Codex] Extend the IDs and loss flags together to keep them aligned even when one word
+        #         splits into many pieces. The SFT loader later shifts both arrays by one position.
         ids, mask = [], []
         def add_tokens(token_ids, mask_val):
             if isinstance(token_ids, int):
@@ -152,8 +166,9 @@ class RustBPETokenizer:
             ids.extend(token_ids)
             mask.extend([mask_val] * len(token_ids))
 
-        # sometimes the first message is a system message...
-        # => just merge it with the second (user) message
+        # [Codex] There is no separate system role marker in this vocabulary. Merge its text into
+        #         the first user turn and pay the copy cost only for conversations that require
+        #         editing.
         if conversation["messages"][0]["role"] == "system":
             # some conversation surgery is necessary here for now...
             conversation = copy.deepcopy(conversation) # avoid mutating the original
@@ -183,6 +198,9 @@ class RustBPETokenizer:
             # content can be either a simple string or a list of parts (e.g. containing tool calls)
             content = message["content"]
 
+            # [Codex] The question can influence attention at later positions. Giving it zero loss
+            #         weight means the model is graded on the reply rather than asked to reproduce
+            #         the question.
             if message["role"] == "user":
                 assert isinstance(content, str), "User messages are simply expected to be strings"
                 value_ids = self.encode(content)
@@ -190,6 +208,9 @@ class RustBPETokenizer:
                 add_tokens(value_ids, 0)
                 add_tokens(user_end, 0)
             elif message["role"] == "assistant":
+                # [Codex] The caller supplies the start marker at inference. The model must predict
+                #         the reply and end marker itself, including any tool requests it
+                #         initiates.
                 add_tokens(assistant_start, 0)
                 if isinstance(content, str):
                     # simple string => simply add the tokens
@@ -218,7 +239,8 @@ class RustBPETokenizer:
                     raise ValueError(f"Unknown content type: {type(content)}")
                 add_tokens(assistant_end, 1)
 
-        # truncate to max_tokens tokens MAX (helps prevent OOMs)
+        # [Codex] Clip both sequences at the same boundary. The limit bounds downstream attention
+        #         work and memory, but the full conversation has already been tokenized here.
         ids = ids[:max_tokens]
         mask = mask[:max_tokens]
         return ids, mask
@@ -229,6 +251,8 @@ class RustBPETokenizer:
         GREEN = '\033[92m'
         RESET = '\033[0m'
         GRAY = '\033[90m'
+        # [Codex] Decoding one ID at a time reveals the training mask at subword boundaries. It
+        #         adds Python calls and a single token may hold only part of a UTF-8 character.
         tokens = []
         for i, (token_id, mask_val) in enumerate(zip(ids, mask)):
             token_str = self.decode([token_id])
@@ -244,7 +268,8 @@ class RustBPETokenizer:
         render the conversation priming the Assistant for a completion.
         Unlike the Chat SFT case, we don't need to return the mask.
         """
-        # We have some surgery to do: we need to pop the last message (of the Assistant)
+        # [Codex] Remove the reference answer from a copy so generation sees only the question. The
+        #         original answer remains available to the evaluator as the grading target.
         conversation = copy.deepcopy(conversation) # avoid mutating the original
         messages = conversation["messages"]
         assert messages[-1]["role"] == "assistant", "Last message must be from the Assistant"
@@ -272,6 +297,8 @@ def get_token_bytes(device="cpu"):
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
+    # [Codex] Use a precomputed ID-to-byte lookup on the evaluation device. Gathering counts by
+    #         target ID avoids decoding each prediction back to text inside the scoring loop.
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
     assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
     with open(token_bytes_path, "rb") as f:

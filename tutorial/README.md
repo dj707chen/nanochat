@@ -24,18 +24,25 @@ You need Python functions, classes, loops and basic arrays. A **tensor** is a mu
 | [9. Teach two chat replies](#9-teach-two-chat-replies) | Fine-tune the checkpoint locally and test the actual chat CLI. |
 | [10. Check your understanding](#10-check-your-understanding) | Try small experiments and troubleshoot common errors. |
 
-For the shortest working route, do sections 1, 2, 7 and 8. Section 9 is optional. All commands start in the repository root. This guide follows checkout `e2f7950`. Its model code matches [upstream revision 92d63d4](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd). The three Python files in this folder are teaching examples. Keep them with this checkout. Source links are relative to it. In the editor, use **⌘P** and enter a location such as `nanochat/gpt.py:151` if a link opens at the top of a file.
+For the shortest working route, do sections 1, 2, 7 and 8. Section 9 is optional. All commands start in the repository root. The line numbers below refer to the annotated files in this checkout. The model computations match [upstream revision 92d63d4](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd). The three Python files in this folder are teaching examples. Keep them with this checkout. Source links are relative to it. In the editor, use **⌘P** and enter a location such as `nanochat/gpt.py:198` if a link opens at the top of a file.
+
+**Reading the comments.** Look for `# [Codex]` in the source files, shell scripts, notebook cells and examples below. It marks a teaching note added or rewritten by Codex for this tutorial. Indented comment lines continue the same note. Search for `[Codex]` as plain text with **⇧⌘F** to find them across the project. The [conversation](conversation.md) records how the guide was made.
 
 ## 1. Set up macOS
 
 ### Create one Python environment
 
-Open Terminal. If you already have this checkout under `~/AI/nanochat`, use the command below. Otherwise type `cd `, drag the folder containing `pyproject.toml` from Finder into Terminal and press Return. Check the files before continuing.
+Open Terminal. In an interactive **zsh** session, first run `setopt interactivecomments` on its own so pasted lines starting with `#` are treated as comments. Repeat that in each new zsh terminal, including the editor’s terminal. Bash already accepts the comments by default.
+
+If you already have this checkout under `~/AI/nanochat`, use the command below. Otherwise type `cd `, drag the folder containing `pyproject.toml` from Finder into Terminal and press Return. Check the files before continuing.
 
 ```bash
+# [Codex] Work from the project root so Python can import the local modules. Check the
+#         files before installing anything.
 cd "$HOME/AI/nanochat"
 pwd
 ls pyproject.toml uv.lock nanochat/gpt.py tutorial/trace.py
+# [Codex] Apple silicon uses arm64. The locked PyTorch wheel needs this architecture.
 uname -m
 ```
 
@@ -44,20 +51,29 @@ These instructions target **Apple silicon**. Expect `arm64`. The pinned PyTorch 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if `uv --version` fails. With Homebrew, run `brew install uv`. Without Homebrew, use Astral’s installer below, then open a new terminal if needed.
 
 ```bash
+# [Codex] Install uv from Astral if needed. This pipes the downloaded installer to sh.
 curl -LsSf https://astral.sh/uv/install.sh | sh
+# [Codex] Make the user-local executable visible in this terminal immediately.
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 From the root, create the local environment and check it.
 
 ```bash
+# [Codex] Use the project’s Python version. The locked sync reuses cached packages and
+#         creates .venv with a Mac-compatible PyTorch build.
 uv --version
 uv python install 3.10
 uv sync --locked --extra cpu
+# [Codex] Activate that interpreter for the remaining commands in this terminal.
 source .venv/bin/activate
+# [Codex] Run a short Python probe. Importing GPT catches missing dependencies before a
+#         training run.
 python - <<'PY'
 import platform, sys, torch
 from nanochat.gpt import GPT
+# [Codex] Check the actual interpreter and hardware. The MPS flag reports whether
+#         PyTorch can use the Apple GPU.
 print(sys.executable)
 print(platform.machine(), sys.version.split()[0], torch.__version__)
 print("Apple GPU available", torch.backends.mps.is_available())
@@ -89,6 +105,8 @@ Choose either editor. Both can use the same `.venv` and the same terminal comman
 ## 2. Run the five-token lab
 
 ```bash
+# [Codex] Train on two four-token rows in memory. Tiny inputs let us inspect every
+#         attention weight without downloading data.
 python -m tutorial.trace
 ```
 
@@ -112,7 +130,7 @@ Two clues matter. The model gives different answers at the same word, and `c_q` 
 
 ### Step through the code
 
-For a repeatable [debug launch](https://code.visualstudio.com/docs/python/debugging), create `.vscode/launch.json` at the root with the following content. If it already exists, add just the inner launch object to its `configurations` list. The `module` field runs the equivalent of `python -m tutorial.trace`.
+For a repeatable [debug launch](https://code.visualstudio.com/docs/python/debugging), create `.vscode/launch.json` at the root with the following content. If it already exists, add just the inner launch object to its `configurations` list. The `module` field runs the equivalent of `python -m tutorial.trace`. `cwd` makes imports resolve from the repository root. `justMyCode` keeps individual steps in project code. The integrated terminal shows the lab output. Keep this JSON free of comments.
 
 ```json
 {
@@ -135,17 +153,17 @@ Click the gutter next to one of these lines, select **Trace one NanoChat block**
 
 | Where to pause | Evaluate in the Debug Console | What it tells you |
 |---|---|---|
-| [`tutorial/trace.py:92`](trace.py#L92) | `x[0].tolist(), y[0].tolist()` | How targets shift by one place |
-| [`nanochat/gpt.py:473`](../nanochat/gpt.py#L473) | `idx.shape, x.shape` | Each ID has become a 32-component vector |
-| [`nanochat/gpt.py:108`](../nanochat/gpt.py#L108) | `self.layer_idx, q.shape, k.shape, v.shape` | The head axis is separate from the feature axis |
-| [`tutorial/trace.py:94`](trace.py#L94) | `step, attn.c_q.weight.grad.norm().item()` | Gradient before the optimizer changes a weight |
-| [`tutorial/trace.py:37`](trace.py#L37) | `weights[0, 0, 2].tolist()` | One query’s distribution after training |
-| [`tutorial/trace.py:71`](trace.py#L71) | `cache.get_pos(), decoded.shape` | Three cached positions, one fresh prediction |
+| [`tutorial/trace.py:142`](trace.py#L142) | `x[0].tolist(), y[0].tolist()` | How targets shift by one place |
+| [`nanochat/gpt.py:572`](../nanochat/gpt.py#L572) | `idx.shape, x.shape` | Each ID has become a 32-component vector |
+| [`nanochat/gpt.py:140`](../nanochat/gpt.py#L140) | `self.layer_idx, q.shape, k.shape, v.shape` | The head axis is separate from the feature axis |
+| [`tutorial/trace.py:149`](trace.py#L149) | `step, attn.c_q.weight.grad.norm().item()` | Gradient before the optimizer changes a weight |
+| [`tutorial/trace.py:58`](trace.py#L58) | `weights[0, 0, 2].tolist()` | One query’s distribution after training |
+| [`tutorial/trace.py:107`](trace.py#L107) | `cache.get_pos(), decoded.shape` | Three cached positions, one fresh prediction |
 
-For the terminal equivalent, run `python -m pdb -m tutorial.trace`. At the `(Pdb)` prompt, enter these lines one at a time.
+For the terminal equivalent, run `python -m pdb -m tutorial.trace`. At the `(Pdb)` prompt, enter these lines one at a time. `b` sets the breakpoint, `c` continues to the next stop, `p` prints the current step and gradient norm, and `q` quits. Stopping twice lets you compare the gradients before the first and second updates.
 
 ```text
-b tutorial/trace.py:94
+b tutorial/trace.py:149
 c
 p step, attn.c_q.weight.grad.norm().item()
 c
@@ -157,7 +175,7 @@ q
 
 ### One sentence supplies four training examples
 
-[`trace.py:79–82`](trace.py#L79-L82) starts with `[0, 2, 3, 0, 4]`, our encoding of `red dot is red .`. Drop the last ID for the inputs and the first ID for the targets.
+[`trace.py:117–123`](trace.py#L117-L123) starts with `[0, 2, 3, 0, 4]`, our encoding of `red dot is red .`. Drop the last ID for the inputs and the first ID for the targets.
 
 | Position `t` | Input `x[t]` | Prefix the model may use | Correct next token `y[t]` |
 |---|---|---|---|
@@ -172,7 +190,7 @@ NanoChat is a **decoder-only Transformer**. The same sequence provides both the 
 
 ### Read the forward pass from the outside in
 
-Start at [`GPT.forward` in nanochat/gpt.py:459–524](../nanochat/gpt.py#L459-L524). Calling `model(x, y)` asks PyTorch to invoke this module’s forward pass with `idx=x` and `targets=y`. Inside `GPT.forward`, the name `x` is reused for floating-point vectors. In the training script `x` holds integer IDs. Check the dtype when you change stack frames.
+Start at [`GPT.forward` in nanochat/gpt.py:551–638](../nanochat/gpt.py#L551-L638). Calling `model(x, y)` asks PyTorch to invoke this module’s forward pass with `idx=x` and `targets=y`. Inside `GPT.forward`, the name `x` is reused for floating-point vectors. In the training script `x` holds integer IDs. Check the dtype when you change stack frames.
 
 ```text
 token IDs  [B,T]                         optional targets  [B,T]
@@ -209,13 +227,13 @@ logits [B,T,Vocab] ──── with targets ───────────�
 
 ### How an ID becomes a vector
 
-[`GPT.__init__`](../nanochat/gpt.py#L165-L192) constructs `transformer.wte`, a table with one learned row per token ID, and `transformer.h`, an ordered list of blocks. `self.transformer.wte(idx)` gathers rows. If `idx[0,2] == 3`, position 2 starts with row 3, the embedding for `is`. Larger ID numbers have no special meaning. During backpropagation repeated uses of the same row contribute to the same row’s gradient.
+[`GPT.__init__`](../nanochat/gpt.py#L215-L249) constructs `transformer.wte`, a table with one learned row per token ID, and `transformer.h`, an ordered list of blocks. `self.transformer.wte(idx)` gathers rows. If `idx[0,2] == 3`, position 2 starts with row 3, the embedding for `is`. Larger ID numbers have no special meaning. During backpropagation repeated uses of the same row contribute to the same row’s gradient.
 
 At lookup, the two occurrences of `red` start identically. Later, the second can use the previous words. The first can only use itself. A large part of the network’s job is turning the same starting representation into different **contextual representations**.
 
-The output map `lm_head` has independent weights. NanoChat rounds the internal vocabulary up to a multiple of 64, so you will see a message about padding 5 to 64. [The final slice](../nanochat/gpt.py#L510-L515) discards the unused columns before computing loss or returning scores. There are still only five possible answers.
+The output map `lm_head` has independent weights. NanoChat rounds the internal vocabulary up to a multiple of 64, so you will see a message about padding 5 to 64. [The final slice](../nanochat/gpt.py#L620-L627) discards the unused columns before computing loss or returning scores. There are still only five possible answers.
 
-**Try it.** Break at `gpt.py:473` on the first pass. Evaluate `torch.equal(x[0,0], x[0,3])`. Now inspect `x[0,0]` and `x[0,3]` at line 512 after several updates. What changed between those two lines?
+**Try it.** Break at `gpt.py:572` on the first pass. Evaluate `torch.equal(x[0,0], x[0,3])`. Now inspect `x[0,0]` and `x[0,3]` at line 624 after several updates. What changed between those two lines?
 
 ## 4. Calculate attention
 
@@ -231,17 +249,24 @@ Think of a lookup in a dictionary. In Python, one key usually returns one value.
 
 The questions are an interpretation. The code learns three matrices through prediction errors. None of the coordinates has a predefined meaning like “color.” A useful way to distinguish them is to hold two fixed. Change a key and the attention weights can move. Change only a value and those weights stay fixed, but the information received can change. Change the query and it can rank all the keys differently.
 
-[`CausalSelfAttention.forward`, lines 84–104](../nanochat/gpt.py#L84-L104) receives normalized features. Here are its three projections.
+[`CausalSelfAttention.forward`, lines 105–135](../nanochat/gpt.py#L105-L135) receives normalized features. Here are its three projections.
 
 ```python
+# [Codex] Each matrix maps the same token features to a different role. A view splits
+#         channels into heads without copying the projection.
 q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+# [Codex] Each key can match a query. Fewer KV heads let groups of query heads reuse
+#         stored keys and values.
 k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+# [Codex] The value carries the features that the attention weights will mix.
 v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 ```
 
-Each bias-free `Linear` computes `x @ weight.T` on the last axis, using the same learned matrix at every position. `.view` splits the projected features into heads. No tokens have exchanged information in these three lines. Our runs have equally many query and key/value heads. [The constructor](../nanochat/gpt.py#L67-L82) also supports grouped-query attention, where several query heads share one set of K and V heads.
+Each bias-free `Linear` computes `x @ weight.T` on the last axis, using the same learned matrix at every position. `.view` splits the projected features into heads. No tokens have exchanged information in these three lines. Our runs have equally many query and key/value heads. [The constructor](../nanochat/gpt.py#L82-L103) also supports grouped-query attention, where several query heads share one set of K and V heads.
 
 ### One head, one row, by hand
+
+[Open the interactive attention example](one-attention-head.html) in a browser. If you are reading on GitHub, open the local HTML file from your checkout. Try changing the query and watch which source positions get more weight.
 
 Use two-dimensional vectors so every operation fits on paper. These are invented inputs to the attention calculation. We will read the trained 16-dimensional head below. Let the query at `is` be `[√2, 0]` and let `D = 2`.
 
@@ -272,18 +297,26 @@ query  0  red     ✓    ·    ·    ·
        3  red     ✓    ✓    ✓    ✓
 ```
 
-In [`trace.py:33–39`](trace.py#L33-L39), `Q`, `K` and `V` have shape `[B,H,T,D]`. PyTorch applies `@` to the final two dimensions independently for every example and head.
+In [`trace.py:46–62`](trace.py#L46-L62), `Q`, `K` and `V` have shape `[B,H,T,D]`. PyTorch applies `@` to the final two dimensions independently for every example and head.
 
 ```python
+# [Codex] Compute all query/key similarities. Scaling by the square root of head width
+#         limits score growth. The explicit score table needs B × H × T² elements.
 scores = (Q @ K.transpose(-1, -2)) / math.sqrt(D)
+# [Codex] Broadcast one triangular mask across examples and heads. Every column after
+#         the query is forbidden.
 future = torch.ones(T, T, dtype=torch.bool).triu(diagonal=1)
+# [Codex] Negative infinity gives forbidden entries zero probability. Each row sums to
+#         one over visible source positions.
 weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1)
+# [Codex] Each query receives a weighted sum of values, producing one D-component
+#         message per head.
 messages = weights @ V
 ```
 
 `triu(diagonal=1)` selects entries strictly above the diagonal. `softmax(dim=-1)` normalizes across the candidate source positions for each query. Multiplying `[T,T] @ [T,D]` gives `[T,D]`. The code joins the heads and applies `c_proj` to mix their outputs back into the model’s `C` features.
 
-**Where is this in the real model?** Follow [`gpt.py:106–128`](../nanochat/gpt.py#L106-L128) into [`flash_attention.py:115–136`](../nanochat/flash_attention.py#L115-L136). On a Mac the wrapper transposes `[B,T,H,D]` to `[B,H,T,D]` and calls [`_sdpa_attention`](../nanochat/flash_attention.py#L77-L110). For this full sequence it delegates to PyTorch’s [scaled dot-product attention](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html) with `is_causal=True`. That function returns the mixed values directly. The lab uses a *forward hook*, a function run after a module returns, to recompute the weights from that module’s inputs and verify the entire projected result.
+**Where is this in the real model?** Follow [`gpt.py:137–167`](../nanochat/gpt.py#L137-L167) into [`flash_attention.py:127–151`](../nanochat/flash_attention.py#L127-L151). On a Mac the wrapper transposes `[B,T,H,D]` to `[B,H,T,D]` and calls [`_sdpa_attention`](../nanochat/flash_attention.py#L81-L122). For this full sequence it delegates to PyTorch’s [scaled dot-product attention](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html) with `is_causal=True`. That function returns the mixed values directly. The lab uses a *forward hook*, a function run after a module returns, to recompute the weights from that module’s inputs and verify the entire projected result.
 
 ### Read the actual head
 
@@ -300,17 +333,21 @@ The lab also replaces the future word with a period and compares every earlier l
 
 ### What NanoChat adds before the dot products
 
-- **Rotary position embeddings (RoPE).** [`apply_rotary_emb`](../nanochat/gpt.py#L57-L65) rotates pairs of coordinates in Q and K by angles that depend on position. If both arrows rotate equally, their dot product is unchanged. A difference in angles changes the comparison, giving the head a signal about relative distance. [The cached sines and cosines](../nanochat/gpt.py#L270-L285) supply different frequencies. V is left unrotated. See [RoFormer](https://arxiv.org/abs/2104.09864).
-- **QK normalization.** [Lines 99–104](../nanochat/gpt.py#L99-L104) RMS-normalize each query and key within each head and multiply both by 1.2. Together these factors multiply the normalized dot products by 1.44 before the usual `1/√D` scaling. This makes the larger scores stand out more in softmax.
-- **Extra value embeddings.** [`has_ve`](../nanochat/gpt.py#L53-L55) selects alternating layers including the last. [Lines 93–97](../nanochat/gpt.py#L93-L97) add a learned token-specific vector to V, scaled by an input-dependent gate for each head. In our two blocks only block 1 gets it. This is why the lab reconstructs block 0.
-- **Context windows.** [`_compute_window_sizes`](../nanochat/gpt.py#L287-L314) tiles the pattern across layers. `L` covers the training context. `S` uses roughly a quarter of it rounded up to a 128-token multiple. The last layer is always long. Both examples use `L`, so only the causal boundary matters.
+- **Rotary position embeddings (RoPE).** [`apply_rotary_emb`](../nanochat/gpt.py#L69-L80) rotates pairs of coordinates in Q and K by angles that depend on position. If both arrows rotate equally, their dot product is unchanged. A difference in angles changes the comparison, giving the head a signal about relative distance. [The cached sines and cosines](../nanochat/gpt.py#L335-L352) supply different frequencies. V is left unrotated. See [RoFormer](https://arxiv.org/abs/2104.09864).
+- **QK normalization.** [Lines 126–135](../nanochat/gpt.py#L126-L135) RMS-normalize each query and key within each head and multiply both by 1.2. Together these factors multiply the normalized dot products by 1.44 before the usual `1/√D` scaling. This makes the larger scores stand out more in softmax.
+- **Extra value embeddings.** [`has_ve`](../nanochat/gpt.py#L62-L67) selects alternating layers including the last. [Lines 118–124](../nanochat/gpt.py#L118-L124) add a learned token-specific vector to V, scaled by an input-dependent gate for each head. In our two blocks only block 1 gets it. This is why the lab reconstructs block 0.
+- **Context windows.** [`_compute_window_sizes`](../nanochat/gpt.py#L354-L383) tiles the pattern across layers. `L` covers the training context. `S` uses roughly a quarter of it rounded up to a 128-token multiple. The last layer is always long. Both examples use `L`, so only the causal boundary matters.
 
 ## 5. Read a block
 
-Open [`Block.forward` in gpt.py:150–153](../nanochat/gpt.py#L150-L153). These two lines are the center of the architecture.
+Open [`Block.forward` in gpt.py:193–203](../nanochat/gpt.py#L193-L203). These two lines are the center of the architecture.
 
 ```python
+# [Codex] Normalize just the attention input. The addition preserves a direct path for
+#         the old features and their gradients.
 x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
+# [Codex] Read the updated state. The same MLP runs independently at every position, so
+#         its work grows linearly with sequence length.
 x = x + self.mlp(norm(x))
 ```
 
@@ -330,7 +367,7 @@ The term “residual norm” can obscure two operations. A **residual connection
 
 **Residual connection.** Imagine the vector at `is` contains `[3,4]`. If attention proposes an update `[0.5,-1]`, the sum is `[3.5,3]`. If it proposes zero, both features survive. This lets a branch learn a correction without simultaneously relearning how to copy everything worth keeping. The sequence of vectors passed along these additions is called the **residual stream**.
 
-**RMSNorm.** A branch should get inputs on a manageable scale even after many additions. [`norm` at gpt.py:42–43](../nanochat/gpt.py#L42-L43) calls `F.rms_norm` over the last axis, with no learned gain or bias. For one vector of length `C` the computation is
+**RMSNorm.** A branch should get inputs on a manageable scale even after many additions. [`norm` at gpt.py:48–49](../nanochat/gpt.py#L48-L49) calls `F.rms_norm` over the last axis, with no learned gain or bias. For one vector of length `C` the computation is
 
 ```text
 rms = sqrt((x₁² + ... + x_C²) / C + ε)
@@ -342,24 +379,30 @@ The small `ε` prevents division by zero. For `[3,4]` the RMS is about 3.536, so
 At the block input, the last axis spans `C` features for **one token**. In QK normalization, it spans `D` features for **one head of one token**. Neither operation averages over other positions or other sentences. You can check the first case directly.
 
 ```bash
+# [Codex] Run a two-row experiment on the CPU. No model weights or data files are
+#         needed.
 python - <<'PY'
 import torch
 from nanochat.gpt import norm
+# [Codex] The second vector is ten times the first. RMSNorm divides each by its own
+#         root mean square, preserving the direction.
 x = torch.tensor([[3., 4.], [30., 40.]])
 print(norm(x))
+# [Codex] Average squared components along the feature axis. Expect both results to be
+#         near one, up to epsilon and rounding.
 print(norm(x).square().mean(dim=-1))
 PY
 ```
 
 ### What the MLP contributes
 
-Attention routes information **between positions**. The multilayer perceptron, or **MLP**, transforms the features **within each position** using the same weights at every position. [`MLP.forward`](../nanochat/gpt.py#L131-L141) expands 32 channels to 128 in the lab, applies `relu(x).square()`, and projects back to 32. The expansion gives the branch space to form combinations of features. The nonlinearity turns `[-2,0,3]` into `[0,0,9]`. Without a nonlinearity, two successive linear transformations could collapse into one.
+Attention routes information **between positions**. The multilayer perceptron, or **MLP**, transforms the features **within each position** using the same weights at every position. [`MLP.forward`](../nanochat/gpt.py#L170-L184) expands 32 channels to 128 in the lab, applies `relu(x).square()`, and projects back to 32. The expansion gives the branch space to form combinations of features. The nonlinearity turns `[-2,0,3]` into `[0,0,9]`. Without a nonlinearity, two successive linear transformations could collapse into one.
 
 A useful mental test is to swap the first word. Before any cross-position mixing, an MLP looking only at the identical `is` vectors has no way to tell the sentences apart. Once attention brings in color information, the MLP at `is` can respond to the combination of the current word and the color.
 
 ### What happens around each block
 
-After the two-line block makes sense, return to [`GPT.forward`, lines 470–508](../nanochat/gpt.py#L470-L508). These details explain differences from a minimal textbook decoder.
+After the two-line block makes sense, return to [`GPT.forward`, lines 567–618](../nanochat/gpt.py#L567-L618). These details explain differences from a minimal textbook decoder.
 
 | Code | Effect |
 |---|---|
@@ -369,17 +412,19 @@ After the two-line block makes sense, return to [`GPT.forward`, lines 470–508]
 | `resid_lambdas[i] * x + x0_lambdas[i] * x0` | Rescales the evolving stream and reintroduces some starting features before each block. |
 | `x_backout` and `backout_lambda` | Save the stream after block index `n_layer // 2` and subtract a learned fraction before the final normalization. |
 
-Read [`init_weights`](../nanochat/gpt.py#L219-L255) for the starting values. For two blocks the residual multipliers start at 1.15 and 1.05, and the `x0` multipliers at 0.20 and 0.05. A small indexing surprise is that `2 // 2 = 1`, the **last** block here. Subtracting `0.2 * x_backout` initially leaves `0.8 * x` in this two-block case. The following RMSNorm largely cancels that positive rescaling. With more blocks, the saved and final vectors can differ in direction.
+Read [`init_weights`](../nanochat/gpt.py#L276-L320) for the starting values. For two blocks the residual multipliers start at 1.15 and 1.05, and the `x0` multipliers at 0.20 and 0.05. A small indexing surprise is that `2 // 2 = 1`, the **last** block here. Subtracting `0.2 * x_backout` initially leaves `0.8 * x` in this two-block case. The following RMSNorm largely cancels that positive rescaling. With more blocks, the saved and final vectors can differ in direction.
 
 ## 6. Follow the gradient
 
 ### From a score to a loss
 
-After the final normalization, [`lm_head` and the loss code](../nanochat/gpt.py#L510-L524) give each candidate token a score. NanoChat crops vocabulary padding and applies `15 * tanh(score / 15)` to smoothly limit extreme logits. There are two ways to call the same model.
+After the final normalization, [`lm_head` and the loss code](../nanochat/gpt.py#L620-L638) give each candidate token a score. NanoChat crops vocabulary padding and applies `15 * tanh(score / 15)` to smoothly limit extreme logits. There are two ways to call the same model.
 
 ```python
-logits = model(x)       # [B,T,Vocab] for inspection or generation
-loss = model(x, y)      # one scalar with the default mean reduction
+# [Codex] These are alternative calls. Running both performs the forward pass twice.
+#         During training the loss call alone is enough.
+logits = model(x)       # [Codex] [B,T,Vocab] for inspection or generation
+loss = model(x, y)      # [Codex] one scalar with the default mean reduction
 ```
 
 Softmax now acts across the **vocabulary**. For a single prediction, cross-entropy is `-ln(p_correct)`. A correct token with probability 0.1 costs about 2.303, and with probability 0.9 costs about 0.105. A uniform guess among five tokens costs `ln(5) ≈ 1.609`. This explains the lab’s initial loss of 1.60881. The loss is continuous even when the most likely word stays the same.
@@ -402,7 +447,7 @@ Use a scalar version of one branch, `u = x + f(x)`. Then `dL/dx = dL/du × (1 + 
 
 ### Why does the first query gradient equal zero?
 
-Return to the first two lines of the lab output. [`gpt.py:226–232`](../nanochat/gpt.py#L226-L232) initializes both attention and MLP output projection matrices to zero. In simplified scalar notation the attention branch returns `r = w_out × message`.
+Return to the first two lines of the lab output. [`gpt.py:285–295`](../nanochat/gpt.py#L285-L295) initializes both attention and MLP output projection matrices to zero. In simplified scalar notation the attention branch returns `r = w_out × message`.
 
 - The derivative with respect to `w_out` is `message`. Even at `w_out = 0`, the output weight can receive a gradient.
 - The derivative with respect to `message` is `w_out`. Initially it is zero. The branch passes no training signal back to its query projection on that pass.
@@ -412,16 +457,16 @@ The `.norm()` printed by the debugger summarizes the size of a gradient matrix. 
 
 ### Match the four operations to the trainer
 
-| Operation | In [`trace.py`](trace.py#L91-L99) | In [`scripts/base_train.py`](../scripts/base_train.py#L506-L540) |
+| Operation | In [`trace.py`](trace.py#L141-L157) | In [`scripts/base_train.py`](../scripts/base_train.py#L568-L616) |
 |---|---|---|
-| Compute predictions and loss | `loss = model(x, y)` | Line 511. A detached copy is used for logging. |
-| Accumulate sensitivities in `.grad` | `loss.backward()` | Lines 513–518. Divide by the number of microbatches before accumulating. |
-| Update weights | `optimizer.step()` | Line 539 on the normal float32 Mac path, after setting the learning rates. |
-| Clear old gradients | `model.zero_grad(set_to_none=True)` | Line 540. The next update starts fresh. |
+| Compute predictions and loss | `loss = model(x, y)` | Line 576. A detached copy is used for logging. |
+| Accumulate sensitivities in `.grad` | `loss.backward()` | Lines 578–588. Divide by the number of microbatches before accumulating. |
+| Update weights | `optimizer.step()` | Line 613 on the normal float32 Mac path, after setting the learning rates. |
+| Clear old gradients | `model.zero_grad(set_to_none=True)` | Line 616. The next update starts fresh. |
 
-**Pause on line 94 of the lab.** Inspect `attn.c_proj.weight.norm().item()` and `attn.c_proj.weight.grad.norm().item()`. The weight is still zero while its gradient is already nonzero. Continue to line 99, just after the update, and inspect them again. Stepping over line 99 sets `.grad` to `None`.
+**Pause on line 149 of the lab.** Inspect `attn.c_proj.weight.norm().item()` and `attn.c_proj.weight.grad.norm().item()`. The weight is still zero while its gradient is already nonzero. Continue to line 157, just after the update, and inspect them again. Stepping over line 157 sets `.grad` to `None`.
 
-[`GPT.setup_optimizer`](../nanochat/gpt.py#L419-L457) groups block matrices for **Muon**, which transforms matrix updates using momentum and approximate orthogonalization. Embeddings, the vocabulary head and special parameters use **AdamW**, which adapts updates using running gradient statistics. [`MuonAdamW.step`](../nanochat/optim.py#L428-L459) dispatches the groups. The simple gradient descent calculation above explains the sign of a derivative. The optimizer determines the actual change to each parameter.
+[`GPT.setup_optimizer`](../nanochat/gpt.py#L505-L549) groups block matrices for **Muon**, which transforms matrix updates using momentum and approximate orthogonalization. Embeddings, the vocabulary head and special parameters use **AdamW**, which adapts updates using running gradient statistics. [`MuonAdamW.step`](../nanochat/optim.py#L467-L498) dispatches the groups. The simple gradient descent calculation above explains the sign of a derivative. The optimizer determines the actual change to each parameter.
 
 ## 7. Pretrain on text
 
@@ -429,31 +474,42 @@ The first lab made the answer easy to inspect. Now use the repository’s data l
 
 ### Choose a device and a separate directory
 
-In **each new terminal** start at the repository root. These settings keep the teaching tokenizer and weights separate from the normal `~/.cache/nanochat` directory used by [`get_base_dir`](../nanochat/common.py#L71-L81).
+In **each new terminal** start at the repository root. These settings keep the teaching tokenizer and weights separate from the normal `~/.cache/nanochat` directory used by [`get_base_dir`](../nanochat/common.py#L75-L86).
 
 ```bash
+# [Codex] Use the project interpreter and a lab-only directory so the tokenizer and
+#         checkpoints stay together.
 source .venv/bin/activate
 export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat-transformer-lab"
+# [Codex] Float32 uses four bytes per number. Eager CPU execution avoids compilation
+#         overhead and keeps Python breakpoints easy to follow.
 export NANOCHAT_DTYPE=float32
 export DEVICE=cpu
 export TORCH_COMPILE_DISABLE=1
+# [Codex] Create the cache if absent. Existing experiments in this folder remain in
+#         place.
 mkdir -p "$NANOCHAT_BASE_DIR"
 ```
 
 CPU is a good first run. Disabling `torch.compile` keeps it easy to debug. **For Apple GPU training**, if the section 1 probe returned `True`, also run the following two lines in that terminal before starting the trainer.
 
 ```bash
+# [Codex] Select the Apple GPU for commands that use $DEVICE. Restore compilation for
+#         the optimizer. The first update may take longer while PyTorch prepares
+#         kernels.
 export DEVICE=mps
 unset TORCH_COMPILE_DISABLE
 ```
 
-Leave compilation enabled on MPS. In this checkout with PyTorch 2.9.1, disabling it produced a CPU/GPU mismatch inside [the optimizer’s `lerp_`](../nanochat/optim.py#L51) on the first MPS update. The compiled run succeeded. A pause on the first iteration is normal. For debugging use the CPU settings. `DEVICE` is a shell variable we explicitly pass to the scripts with `--device-type`.
+Leave compilation enabled on MPS. In this checkout with PyTorch 2.9.1, disabling it produced a CPU/GPU mismatch inside [the optimizer’s `lerp_`](../nanochat/optim.py#L54) on the first MPS update. The compiled run succeeded. A pause on the first iteration is normal. For debugging use the CPU settings. `DEVICE` is a shell variable we explicitly pass to the scripts with `--device-type`.
 
 ### Get one training shard and a validation shard
 
 **Optional shortcut for an existing NanoChat installation.** If you already have both shards in the default cache, copy them first. Otherwise skip this block.
 
 ```bash
+# [Codex] Reuse a local training shard and the reserved validation shard to save
+#         network time. The -n flag on cp keeps existing destination files.
 mkdir -p "$NANOCHAT_BASE_DIR/base_data_climbmix"
 cp -n "$HOME/.cache/nanochat/base_data_climbmix/"shard_{00000,06542}.parquet \
   "$NANOCHAT_BASE_DIR/base_data_climbmix/"
@@ -462,36 +518,50 @@ cp -n "$HOME/.cache/nanochat/base_data_climbmix/"shard_{00000,06542}.parquet \
 Run the downloader in either case. It skips existing files.
 
 ```bash
+# [Codex] Fetch one training shard plus validation. Cached files let later runs skip
+#         the same downloads.
 python -m nanochat.dataset -n 1
+# [Codex] Inspect file sizes before starting the tokenizer.
 ls -lh "$NANOCHAT_BASE_DIR/base_data_climbmix"
 ```
 
-Check for **both** `shard_00000.parquet` and `shard_06542.parquet` and a `2/2` result. Together they take about 184 MB in the tested dataset. [`dataset.py:136–160`](../nanochat/dataset.py#L136-L160) adds the validation shard automatically. The loader reserves the last sorted file for validation. With just one file it has no training data. Keep the `-n 1` flag, as omitting it requests the entire collection.
+Check for **both** `shard_00000.parquet` and `shard_06542.parquet` and a `2/2` result. Together they take about 184 MB in the tested dataset. [`dataset.py:149–175`](../nanochat/dataset.py#L149-L175) adds the validation shard automatically. The loader reserves the last sorted file for validation. With just one file it has no training data. Keep the `-n 1` flag, as omitting it requests the entire collection.
 
 ### Learn a vocabulary
 
 ```bash
+# [Codex] Cap the training text to keep the BPE exercise small. A 4,096-entry
+#         vocabulary also bounds the width of the model’s output layer.
 python -m scripts.tok_train --max-chars=5000000 --vocab-size=4096
+# [Codex] Confirm that the tokenizer and token-size data were written under the lab
+#         directory.
 ls "$NANOCHAT_BASE_DIR/tokenizer"
 ```
 
-[`scripts/tok_train.py`](../scripts/tok_train.py#L28-L91) feeds training text to [`RustBPETokenizer.train_from_iterator`](../nanochat/tokenizer.py#L41-L61). Byte-pair encoding (BPE) starts with bytes and repeatedly merges frequent adjacent pieces. It can represent an unfamiliar word with several tokens. This step learns how to split text. The Transformer weights are still untrained.
+[`scripts/tok_train.py`](../scripts/tok_train.py#L30-L107) feeds training text to [`RustBPETokenizer.train_from_iterator`](../nanochat/tokenizer.py#L41-L65). Byte-pair encoding (BPE) starts with bytes and repeatedly merges frequent adjacent pieces. It can represent an unfamiliar word with several tokens. This step learns how to split text. The Transformer weights are still untrained.
 
 Expect `tokenizer.pkl` and `token_bytes.pt`. The second file stores token byte lengths for evaluation. The 4,096 entries include nine special tokens, such as `<|bos|>` for the beginning of a document. **Keep this tokenizer with its checkpoints.** Relearning a vocabulary in the same directory can change which text each ID represents, even if the vocabulary size stays the same. Use a fresh `NANOCHAT_BASE_DIR` for a new tokenizer.
 
-[`dataloader.py:98–161`](../nanochat/dataloader.py#L98-L161) prepends a beginning-of-sequence token, packs or crops documents into `T+1` IDs, then takes `row_buffer[:, :-1]` for inputs and `row_buffer[:, 1:]` for targets. This is the same shift as the red and blue sentences. Inspect a real row before training.
+[`dataloader.py:107–182`](../nanochat/dataloader.py#L107-L182) prepends a beginning-of-sequence token, packs or crops documents into `T+1` IDs, then takes `row_buffer[:, :-1]` for inputs and `row_buffer[:, 1:]` for targets. This is the same shift as the red and blue sentences. Inspect a real row before training.
 
 ```bash
+# [Codex] Inspect a CPU batch before paying the cost of a training loop.
 python - <<'PY'
 import torch
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.tokenizer import get_tokenizer
+# [Codex] Load the lab vocabulary and request two rows. The first next() triggers
+#         reading, tokenizing and packing the source documents.
 tok = get_tokenizer()
 loader = tokenizing_distributed_data_loader_bos_bestfit(tok, 2, 128, "train", device="cpu")
 x, y = next(loader)
+# [Codex] Check that each input has a target. A one-position shift teaches the model to
+#         predict the following token.
 print(x.shape, y.shape)
 print("First input ID is BOS", x[0, 0].item() == tok.get_bos_token_id())
 print("Shift verified", torch.equal(x[:, 1:], y[:, :-1]))
+# [Codex] Decode just a few IDs for inspection. Per-token Python calls are slow for a
+#         whole corpus.
 print("First few input pieces", [tok.decode([i]) for i in x[0, :8].tolist()])
 PY
 ```
@@ -501,6 +571,11 @@ PY
 Use the following command as a unit. Repeating it with the same directory, tag and step replaces the lab checkpoint. If you want to preserve both device runs, use a separate lab directory for each.
 
 ```bash
+# [Codex] Use two 64-wide heads in each of two layers. Full attention is inexpensive at
+#         128 positions. Two rows give 256 targets per step, so one microbatch fills an
+#         update.
+# [Codex] Stop after 20 updates. Small validation runs track progress while skipping
+#         the more expensive CORE benchmark and periodic text generation.
 python -m scripts.base_train \
   --device-type="$DEVICE" --run=dummy --model-tag=mac2 \
   --depth=2 --aspect-ratio=64 --head-dim=64 --window-pattern=L \
@@ -512,10 +587,10 @@ python -m scripts.base_train \
 
 | Setting | Why this value works |
 |---|---|
-| `--depth=2 --aspect-ratio=64 --head-dim=64` | [`build_model_meta`](../scripts/base_train.py#L129-L151) computes width `2 × 64 = 128` and rounds up to a multiple of 64. That gives two heads of 64 features each. The script allocates storage with `to_empty` and fills it with `init_weights`. |
+| `--depth=2 --aspect-ratio=64 --head-dim=64` | [`build_model_meta`](../scripts/base_train.py#L142-L171) computes width `2 × 64 = 128` and rounds up to a multiple of 64. That gives two heads of 64 features each. The script allocates storage with `to_empty` and fills it with `init_weights`. |
 | `--window-pattern=L` | Every query can use its entire prefix. The Mac’s PyTorch SDPA fallback warning is expected. |
 | `--max-seq-len=128 --device-batch-size=2` | One forward/backward pass processes two rows of 128 predictions. |
-| `--total-batch-size=256` | Measured in **tokens**. On one Mac, `256 / (2 × 128) = 1` microbatch per optimizer step. [The divisibility check](../scripts/base_train.py#L406-L413) enforces a whole number. |
+| `--total-batch-size=256` | Measured in **tokens**. On one Mac, `256 / (2 × 128) = 1` microbatch per optimizer step. [The divisibility check](../scripts/base_train.py#L455-L465) enforces a whole number. |
 | `--num-iterations=20 --warmup-steps=2` | Twenty updates, including two steps of learning-rate warmup. Total training targets are `20 × 256 = 5120`. |
 | `--eval-every=10 --eval-tokens=1024` | Validate at steps 0, 10 and 20 using four small batches each time. |
 | `--core-metric-every=-1 --sample-every=-1 --run=dummy` | Skip the larger benchmark, periodic text generation and external experiment logging. We generate separately. |
@@ -527,11 +602,13 @@ python -m scripts.base_train \
 | CPU, compilation disabled | 3.941746 | 3.932550 | 3.922247 |
 | MPS, compilation enabled | 3.941857 | 3.933328 | 3.923401 |
 
-The printed training loss is smoothed and uses natural logarithms per token. [Validation bits per byte](../nanochat/loss_eval.py#L9-L65) converts the summed loss to bits and divides by the number of represented bytes, excluding special and ignored targets. Compare like metrics. Lower validation values mean the model assigned more probability to this held-out text overall. This tiny validation sample gives little evidence about general language ability.
+The printed training loss is smoothed and uses natural logarithms per token. [Validation bits per byte](../nanochat/loss_eval.py#L11-L75) converts the summed loss to bits and divides by the number of represented bytes, excluding special and ignored targets. Compare like metrics. Lower validation values mean the model assigned more probability to this held-out text overall. This tiny validation sample gives little evidence about general language ability.
 
-[The training loop](../scripts/base_train.py#L416-L437) numbers updates from zero. A final training line at `00019/00020` followed by validation and saving at 20 is correct. [`save_checkpoint`](../nanochat/checkpoint_manager.py#L41-L58) writes three files.
+[The training loop](../scripts/base_train.py#L468-L492) numbers updates from zero. A final training line at `00019/00020` followed by validation and saving at 20 is correct. [`save_checkpoint`](../nanochat/checkpoint_manager.py#L41-L63) writes three files.
 
 ```bash
+# [Codex] Check the saved step numbers and sizes. Inference needs the model and
+#         metadata. Optimizer state is used when resuming training.
 ls -lh "$NANOCHAT_BASE_DIR/base_checkpoints/mac2"
 ```
 
@@ -548,7 +625,11 @@ For deeper experiments, first change one variable. For example, use `--total-bat
 Keep the terminal settings from section 7. Our [`complete.py`](complete.py) loads exactly the `mac2` base checkpoint at step 20. It shows the prompt tokenization, the five most likely next pieces and a continuation of at most 24 new tokens.
 
 ```bash
+# [Codex] Inspect the top five probabilities, then choose the largest logit at each
+#         step. The engine caches earlier keys and values.
 python -m tutorial.complete "The sky is" --device-type="$DEVICE"
+# [Codex] Reload the same checkpoint and sample with a fixed seed. Temperature changes
+#         the sampling distribution without changing the weights.
 python -m tutorial.complete "The sky is" --device-type="$DEVICE" --temperature=0.8
 ```
 
@@ -568,19 +649,21 @@ Top five next tokens before temperature scaling
 
 The three words became four text pieces plus BOS. The leading spaces belong to the pieces. One row of 4,096 scores exists for each of the five positions. The last row predicts what follows ` is`. The largest probability, about 0.00035, is only slightly above a uniform guess of `1/4096 ≈ 0.00024`. Expect jumbled continuations. The successful result is an interpretable sequence of computations and a checkpoint you can reload.
 
-To run the repository’s [built-in sampling and evaluation](../scripts/base_eval.py#L166-L215) with its own prompts, use the following. It also samples from BOS alone and prints training and validation bits per byte. Selecting the modes explicitly avoids the larger CORE evaluation.
+To run the repository’s [built-in sampling and evaluation](../scripts/base_eval.py#L183-L241) with its own prompts, use the following. It also samples from BOS alone and prints training and validation bits per byte. Selecting the modes explicitly avoids the larger CORE evaluation.
 
 ```bash
+# [Codex] Evaluate the saved weights on a small text budget and generate samples.
+#         Skipping CORE avoids downloading the downstream benchmark suite.
 python -m scripts.base_eval --device-type="$DEVICE" --model-tag=mac2 --step=20 \
   --eval=bpb,sample --device-batch-size=2 --split-tokens=1024
 ```
 
 ### Trace a single generation step
 
-1. [`load_model`](../nanochat/checkpoint_manager.py#L148-L171) selects the `base_checkpoints` directory. [`build_model`](../nanochat/checkpoint_manager.py#L76-L114) reconstructs `GPTConfig`, restores weights, selects evaluation mode and loads the tokenizer. `model.eval()` selects inference behavior for mode-sensitive modules. `torch.inference_mode()` separately turns off autograd bookkeeping.
-2. [`complete.py`](complete.py#L26-L39) encodes the prompt and calls `model(ids_tensor)` without targets. `logits[0, -1]` means example zero, last position, all candidate tokens. Softmax converts those 4,096 scores into probabilities for display.
-3. [`sample_next_token`](../nanochat/engine.py#L141-L157) chooses the highest score at temperature zero. At positive temperature it divides logits by temperature, then samples from softmax. Values below 1 sharpen the distribution. The helper shows the **same unscaled** top five for both commands and uses seed 42. It does not restrict sampling to those five.
-4. Append the chosen ID to the prefix. Repeat. A text-generating model is **autoregressive** because each generated token becomes input for the next prediction. [`GPT.generate`](../nanochat/gpt.py#L526-L555) is the short, uncached version to read first. [`Engine.generate_batch`](../nanochat/engine.py#L277-L299) returns the prompt and completion together, so the helper slices off `len(ids)` before decoding.
+1. [`load_model`](../nanochat/checkpoint_manager.py#L166-L191) selects the `base_checkpoints` directory. [`build_model`](../nanochat/checkpoint_manager.py#L83-L129) reconstructs `GPTConfig`, restores weights, selects evaluation mode and loads the tokenizer. `model.eval()` selects inference behavior for mode-sensitive modules. `torch.inference_mode()` separately turns off autograd bookkeeping.
+2. [`complete.py`](complete.py#L37-L56) encodes the prompt and calls `model(ids_tensor)` without targets. `logits[0, -1]` means example zero, last position, all candidate tokens. Softmax converts those 4,096 scores into probabilities for display.
+3. [`sample_next_token`](../nanochat/engine.py#L152-L175) chooses the highest score at temperature zero. At positive temperature it divides logits by temperature, then samples from softmax. Values below 1 sharpen the distribution. The helper shows the **same unscaled** top five for both commands and uses seed 42. It does not restrict sampling to those five.
+4. Append the chosen ID to the prefix. Repeat. A text-generating model is **autoregressive** because each generated token becomes input for the next prediction. [`GPT.generate`](../nanochat/gpt.py#L640-L680) is the short, uncached version to read first. [`Engine.generate_batch`](../nanochat/engine.py#L313-L338) returns the prompt and completion together, so the helper slices off `len(ids)` before decoding.
 
 ### Why cache keys and values?
 
@@ -592,11 +675,11 @@ After reading `red dot`, the model receives `is`. Causality guarantees that appe
 | Decode | `is` | positions 0, 1, 2 | after `is` |
 | Decode | generated `red` | positions 0, 1, 2, 3 | after the new `red` |
 
-[`KVCache`](../nanochat/engine.py#L82-L137) stores two tensors shaped `[layers,B,capacity,KV heads,D]` and the previous normalized embedding needed by the smear path. [`Engine.generate`](../nanochat/engine.py#L194-L218) processes the prompt once and prepares the decode cache. Then it [passes one new ID per row](../nanochat/engine.py#L269-L275). [`gpt.py:466–468`](../nanochat/gpt.py#L466-L468) offsets RoPE by the cache position. The last attention layer advances that position **once per forward call**, so every layer writes to the same time slots.
+[`KVCache`](../nanochat/engine.py#L86-L148) stores two tensors shaped `[layers,B,capacity,KV heads,D]` and the previous normalized embedding needed by the smear path. [`Engine.generate`](../nanochat/engine.py#L217-L244) processes the prompt once and prepares the decode cache. Then it [passes one new ID per row](../nanochat/engine.py#L304-L311). [`gpt.py:561–565`](../nanochat/gpt.py#L561-L565) offsets RoPE by the cache position. The last attention layer advances that position **once per forward call**, so every layer writes to the same time slots.
 
-On Mac, [`flash_attention.py:163–185`](../nanochat/flash_attention.py#L163-L185) writes the new K and V into the cache and reads only the populated prefix. For a single new query [line 97](../nanochat/flash_attention.py#L90-L97) uses `is_causal=False`. Why is this safe? The keys supplied to that call already end at the current position. There is no future key to mask.
+On Mac, [`flash_attention.py:178–204`](../nanochat/flash_attention.py#L178-L204) writes the new K and V into the cache and reads only the populated prefix. For a single new query [line 105](../nanochat/flash_attention.py#L96-L105) uses `is_causal=False`. Why is this safe? The keys supplied to that call already end at the current position. There is no future key to mask.
 
-Caching trades memory for computation. Within a full window, one new query compares against about `T` keys per head instead of recomputing the whole `T × T` table. The [last check in the first lab](trace.py#L64-L72) verifies the prediction at `is` agrees with the full calculation to floating-point tolerance.
+Caching trades memory for computation. Within a full window, one new query compares against about `T` keys per head instead of recomputing the whole `T × T` table. The [last check in the first lab](trace.py#L96-L108) verifies the prediction at `is` agrees with the full calculation to floating-point tolerance.
 
 ## 9. Teach two chat replies
 
@@ -604,18 +687,22 @@ The `mac2` base model learned to continue text. Chat introduces a sequence forma
 
 ### Inspect an example before training
 
-[`tutorial/fit_chat.py`](fit_chat.py) loads `mac2` at step 20 on CPU. It creates two examples, one for red and one for blue. [`render_conversation`](../nanochat/tokenizer.py#L140-L224) encodes the messages and produces a flag for each token. Consider a simplified case in which `red` is a single token.
+[`tutorial/fit_chat.py`](fit_chat.py) loads `mac2` at step 20 on CPU. It creates two examples, one for red and one for blue. [`render_conversation`](../nanochat/tokenizer.py#L153-L246) encodes the messages and produces a flag for each token. Consider a simplified case in which `red` is a single token.
 
 ```text
 piece     BOS  user_start  question…  user_end  assistant_start  red  assistant_end
 flag       0       0          0          0            0           1         1
 ```
 
-In [`make_example`](fit_chat.py#L12-L22) the input ends one token early, while the targets **and their flags** start one token late.
+In [`make_example`](fit_chat.py#L12-L31) the input ends one token early, while the targets **and their flags** start one token late.
 
 ```python
+# [Codex] Drop the last input and first target so input position t predicts token t+1.
+#         The outer list creates one batch row.
 x = torch.tensor([ids[:-1]])
 y = torch.tensor([ids[1:]])
+# [Codex] Shift the supervision flags with the labels. Ignored targets still occupy
+#         context and incur computation, but add no direct loss.
 y[torch.tensor([mask[1:]]) == 0] = -1
 ```
 
@@ -631,9 +718,14 @@ At `assistant_start`, the target is `red`. At `red`, the target is `assistant_en
 With the section 7 environment still active, run the following. The teaching script uses CPU even if you pretrained on MPS. It averages two per-conversation losses, updates all weights with PyTorch AdamW for 40 steps and saves a small inference checkpoint under `chatsft_checkpoints/dots`. Running it again replaces those two output files. The `mac2` base checkpoint stays intact.
 
 ```bash
+# [Codex] Train only on two conversations for 40 CPU updates. The dots checkpoint keeps
+#         these weights separate from the base model.
 python -m tutorial.fit_chat
+# [Codex] Use greedy decoding to make the two checks repeatable. Each new CLI process
+#         pays the cost of loading the checkpoint.
 python -m scripts.chat_cli --source=sft --model-tag=dots --step=40 \
   --device-type=cpu --temperature=0 --prompt="What color is the red dot?"
+# [Codex] Change only the color in the prompt and check that the reply changes with it.
 python -m scripts.chat_cli --source=sft --model-tag=dots --step=40 \
   --device-type=cpu --temperature=0 --prompt="What color is the blue dot?"
 ```
@@ -645,9 +737,11 @@ Assistant: red<|assistant_end|>
 Assistant: blue<|assistant_end|>
 ```
 
-[`chat_cli.py:71–96`](../scripts/chat_cli.py#L71-L96) wraps user text in the chat markers, appends the assistant start marker and streams IDs until completion. The end marker may be printed. To type your own messages, omit `--prompt`.
+[`chat_cli.py:82–114`](../scripts/chat_cli.py#L82-L114) wraps user text in the chat markers, appends the assistant start marker and streams IDs until completion. The end marker may be printed. To type your own messages, omit `--prompt`.
 
 ```bash
+# [Codex] Keep one process open for several turns to avoid repeated checkpoint loads.
+#         Longer histories leave less room for new tokens.
 python -m scripts.chat_cli --source=sft --model-tag=dots --step=40 \
   --device-type=cpu --temperature=0
 ```
@@ -656,7 +750,7 @@ Enter `What color is the red dot?` first. Enter `clear`, then try `What color is
 
 ### Find the full SFT implementation
 
-The teaching exercise uses a short loop to make the loss mask visible. For the repository’s full path, read [`scripts/chat_sft.py:94–149`](../scripts/chat_sft.py#L94-L149) for loading base parameters and optimizer state, [lines 161–174](../scripts/chat_sft.py#L161-L174) for SmolTalk, MMLU and GSM8K, [lines 218–298](../scripts/chat_sft.py#L218-L298) for packing and masking, and [lines 391–435](../scripts/chat_sft.py#L391-L435) for saving and learning. Use `python -m scripts.chat_sft --help` to inspect its options.
+The teaching exercise uses a short loop to make the loss mask visible. For the repository’s full path, read [`scripts/chat_sft.py:100–162`](../scripts/chat_sft.py#L100-L162) for loading base parameters and optimizer state, [lines 174–189](../scripts/chat_sft.py#L174-L189) for SmolTalk, MMLU and GSM8K, [lines 237–330](../scripts/chat_sft.py#L237-L330) for packing and masking, and [lines 431–479](../scripts/chat_sft.py#L431-L479) for saving and learning. Use `python -m scripts.chat_sft --help` to inspect its options.
 
 That trainer loads the larger datasets and packs complete conversations. The 128-token lab context is too short for many of them. If no queued conversation fits, the loader can produce a row consisting entirely of padding. Use a longer-context base run for that project. [`runs/runcpu.sh`](../runs/runcpu.sh) gives a larger training recipe. Read it before running it, since it sets the default cache path explicitly, retrains a tokenizer and schedules thousands of updates.
 
@@ -664,9 +758,9 @@ That trainer loads the larger datasets and packs complete conversations. The 128
 
 ### Predict, run, explain
 
-1. **Remove the clue.** At [`trace.py:54`](trace.py#L54), evaluate `model(x[:, 1:3])[:, -1].softmax(-1)`. The two prefixes now both say `dot is`. Can their probabilities differ?
-2. **Test the mask.** At line 37 compare `scores[0,0,2].softmax(-1)` with `weights[0,0,2]`. Which column becomes exactly zero? Why can a raw score of zero still receive weight?
-3. **Check the residual.** Break at [`gpt.py:151`](../nanochat/gpt.py#L151) on the first training pass. Store `before = x.detach().clone()` in the Debug Console and step over the attention line. Evaluate `(x - before).abs().max().item()`. Repeat after an update.
+1. **Remove the clue.** At [`trace.py:83`](trace.py#L83), evaluate `model(x[:, 1:3])[:, -1].softmax(-1)`. The two prefixes now both say `dot is`. Can their probabilities differ?
+2. **Test the mask.** At line 58 compare `scores[0,0,2].softmax(-1)` with `weights[0,0,2]`. Which column becomes exactly zero? Why can a raw score of zero still receive weight?
+3. **Check the residual.** Break at [`gpt.py:198`](../nanochat/gpt.py#L198) on the first training pass. Store `before = x.detach().clone()` in the Debug Console and step over the attention line. Evaluate `(x - before).abs().max().item()`. Repeat after an update.
 4. **Estimate memory.** Hold the number of heads and batch size fixed. If `T` doubles, what happens to the size of a materialized attention score table? What about the K/V cache?
 5. **Distinguish training from inference.** At the end of `check_predictions`, why can we pass a single input ID with `kv_cache`, while `model(x[:, :1])` without a cache triggers an assertion?
 
@@ -676,7 +770,7 @@ That trainer loads the larger datasets and packs complete conversations. The 128
 2. Column 3 is the future answer. A finite score of zero contributes `exp(0) = 1` before normalization. The negative-infinity mask contributes zero.
 3. Initially the difference is zero because `attn.c_proj` starts at zero. After optimization it can be nonzero. This observation concerns the branch inside the block, after the outer residual rescaling.
 4. The table grows fourfold because it has two time axes. The cache grows twofold because it stores one K and one V per position per layer. Optimized attention kernels can avoid storing the full table.
-5. [`GPT.forward`](../nanochat/gpt.py#L475-L492) expects `T > 1` on the uncached previous-token mixing path. The cached path keeps the previous embedding and handles one new ID. A prompt consisting only of BOS works through the engine.
+5. [`GPT.forward`](../nanochat/gpt.py#L574-L595) expects `T > 1` on the uncached previous-token mixing path. The cached path keeps the previous embedding and handles one new ID. A prompt consisting only of BOS works through the engine.
 
 ### Troubleshooting
 
@@ -690,7 +784,7 @@ That trainer loads the larger datasets and packs complete conversations. The 128
 | `total_batch_size ... must be a multiple` | On one Mac divide the total token count by `device_batch_size × max_seq_len`. The quotient must be a positive integer. |
 | Out of memory | Reduce `--device-batch-size` from 2 to 1 while keeping the total batch at 256. The trainer will accumulate two passes. Keep `--eval-tokens` at least as large as one microbatch. |
 | No checkpoint found | Check the cache path, stage, tag and step. Base completion uses `base/mac2/20`. Chat uses `sft/dots/40`. Always pair a checkpoint with the tokenizer that produced its IDs. |
-| `0.00MiB` peak memory or a warning about Flash Attention 3 | [The trainer’s memory counter](../scripts/base_train.py#L85-L96) reports zero on non-CUDA devices. The SDPA path is expected on a Mac. |
+| `0.00MiB` peak memory or a warning about Flash Attention 3 | [The trainer’s memory counter](../scripts/base_train.py#L92-L105) reports zero on non-CUDA devices. The SDPA path is expected on a Mac. |
 | The generated text is incoherent | Check the target shift, finite loss and saved checkpoint first. Twenty updates on web text are a pipeline check. Use the tiny memorization experiments to observe a clear learned behavior. |
 
 If you can trace a single prediction, you have the core idea. The query at `is` compares with earlier keys. The resulting weights mix values into the current position. Residual additions preserve earlier features, the MLP transforms the combination, and the final head scores possible next tokens. During training the loss sends a signal back through those same operations. During generation the selected token extends the sequence.

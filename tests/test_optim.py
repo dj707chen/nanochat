@@ -12,6 +12,8 @@ python -m pytest tests/test_optim.py -v
 import pytest
 import torch
 
+# [Codex] Collection can run on a Mac. The compiled CUDA update tests need a compatible GPU and
+#         otherwise skip before allocating any test tensors.
 cuda_available = torch.cuda.is_available()
 pytestmark = pytest.mark.skipif(not cuda_available, reason="optimizer tests require CUDA")
 
@@ -29,6 +31,8 @@ MUON_TALL_SHAPE = (64, 32)
 
 def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     """The menagerie: small/large AdamW params, wide/tall Muon stacks."""
+    # [Codex] A local generator produces the same starting tensors for a given seed. Adding a known
+    #         offset lets us build a simple problem with an exact optimum.
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     def rand(shape):
         base = torch.randn(shape, generator=gen, device=DEVICE) * 0.05
@@ -36,6 +40,8 @@ def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     params = [rand(ADAMW_SMALL_SHAPE), rand(ADAMW_LARGE_SHAPE)]
     params += [rand(MUON_WIDE_SHAPE) for _ in range(3)]
     params += [rand(MUON_TALL_SHAPE) for _ in range(2)]
+    # [Codex] Group Muon matrices by shape so each group can be stacked for batched products. Wide
+    #         and tall inputs exercise both orientations of the orthogonalization step.
     groups = [
         dict(kind="adamw", params=params[0:1], lr=0.02, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         dict(kind="adamw", params=params[1:2], lr=0.02, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.0),
@@ -52,6 +58,9 @@ def test_adamw_matches_torch_reference():
     p_ref = torch.nn.Parameter(p_ours.detach().clone())
     opt_ours = MuonAdamW([dict(kind="adamw", params=[p_ours], **hypers)])
     opt_ref = torch.optim.AdamW([p_ref], **hypers)
+    # [Codex] Feed identical gradients into independent parameter copies. Several steps test the
+    #         running moments and decay without spending time on a neural network forward or
+    #         backward pass.
     for step in range(10):
         grad = torch.randn(p_ours.shape, generator=torch.Generator(device=DEVICE).manual_seed(step), device=DEVICE)
         p_ours.grad = grad.clone()
@@ -63,6 +72,8 @@ def test_adamw_matches_torch_reference():
 
 def test_determinism():
     """Two identical runs must produce bitwise identical parameters."""
+    # [Codex] Rebuild the optimizer so its state also starts fresh. Cloning final values preserves
+    #         a snapshot for a bitwise comparison after the second run.
     results = []
     for _ in range(2):
         params, groups = make_params_and_groups()
@@ -83,6 +94,8 @@ def test_convergence():
     targets = [p.detach().clone() for p in targets_params]
     params, groups = make_params_and_groups(seed=999, offset=0.1) # start offset from the targets
     opt = MuonAdamW(groups)
+    # [Codex] Measuring each distance with item() synchronizes the GPU. Do it only at the ends of
+    #         the experiment and supply the quadratic loss gradient directly each step.
     def distances():
         return [(p.detach() - t).norm().item() for p, t in zip(params, targets)]
     initial = distances()
@@ -102,12 +115,17 @@ def test_muon_update_is_orthogonalized():
     should be (near) semi-orthogonal after the polar iteration: its nonzero
     singular values land in a band around 1, rather than being spread out.
     """
+    # [Codex] Starting at zero with unit learning rate and no decay makes the negative parameter
+    #         equal to the first update. This isolates the transformation applied to a raw random
+    #         gradient.
     p = torch.nn.Parameter(torch.zeros(MUON_WIDE_SHAPE, device=DEVICE))
     group = dict(kind="muon", params=[p], lr=1.0, momentum=0.0, ns_steps=5, beta2=1.0, weight_decay=0.0)
     opt = MuonAdamW([group])
     p.grad = torch.randn(p.shape, generator=torch.Generator(device=DEVICE).manual_seed(0), device=DEVICE)
     opt.step()
     # with lr=1, wd=0: p_new = -update, so the update is just -p
+    # [Codex] Singular values measure stretch along independent directions. Their ratio ignores
+    #         overall scale. The decomposition is costly, so use it here on one small matrix.
     svals = torch.linalg.svdvals(-p.detach().float())
     # NorMuon variance reduction rescales the magnitude, so normalize by the mean
     svals = svals / svals.mean()
