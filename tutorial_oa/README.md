@@ -208,8 +208,8 @@ x0 and residual stream  [B,T,C]                             │
     ↓                                                       │
 repeat for each block                                       │
     ├─ blend stream with x0                                 │
-    ├─ add attention applied to normalized features          │
-    └─ add MLP applied to normalized features                │
+    ├─ add attention applied to normalized features         │
+    └─ add MLP applied to normalized features               │
     ↓                                                       │
 subtract a scaled saved stream → RMSNorm                    │
     ↓                                                       │
