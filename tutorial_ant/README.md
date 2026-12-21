@@ -81,7 +81,7 @@ uv --version
 
 ```bash
 mkdir -p ~/AI && cd ~/AI
-git clone https://github.com/karpathy/nanochat.git
+git clone https://github.com/dj707chen/nanochat.git
 cd nanochat
 uv sync --extra cpu
 source .venv/bin/activate
