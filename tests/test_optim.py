@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Test the combined MuonAdamW optimizer (single rank, no process group).
 The AdamW half is checked against torch.optim.AdamW as a reference;
@@ -10,15 +10,17 @@ dominates the runtime of this file).
 python -m pytest tests/test_optim.py -v
 """
 
-# [AI] BACKGROUND: an optimizer turns gradients into parameter updates. nanochat's MuonAdamW combines two:
-# [AI]   - AdamW: the standard adaptive optimizer (keeps running averages of the gradient and its square, with
-# [AI]     decoupled weight decay). Used for embeddings, the output head and small scalars.
-# [AI]   - Muon: for the 2D weight matrices inside Transformer blocks. It takes momentum-averaged gradients and
-# [AI]     "orthogonalizes" them (pushes the update matrix toward one whose singular values are all ~1) with a
-# [AI]     few cheap matrix-multiplication iterations, so every direction of a weight matrix is updated at a
-# [AI]     comparable rate.
-# [AI] Each parameter group in the optimizer carries kind="adamw" or kind="muon" plus its hyperparameters.
-# [AI] The step functions are written with torch.compile into fused GPU kernels, hence these tests need CUDA.
+"""
+[AI] BACKGROUND: an optimizer turns gradients into parameter updates. nanochat's MuonAdamW combines two:
+  - AdamW: the standard adaptive optimizer (keeps running averages of the gradient and its square, with
+    decoupled weight decay). Used for embeddings, the output head and small scalars.
+  - Muon: for the 2D weight matrices inside Transformer blocks. It takes momentum-averaged gradients and
+    "orthogonalizes" them (pushes the update matrix toward one whose singular values are all ~1) with a
+    few cheap matrix-multiplication iterations, so every direction of a weight matrix is updated at a
+    comparable rate.
+Each parameter group in the optimizer carries kind="adamw" or kind="muon" plus its hyperparameters.
+The step functions are written with torch.compile into fused GPU kernels, hence these tests need CUDA.
+"""
 import pytest
 import torch
 
@@ -32,20 +34,24 @@ if cuda_available:
 DEVICE = "cuda"
 
 # keep shapes small and reuse them across tests so the fused kernels compile once
-# [AI] (torch.compile specializes on tensor shapes, so reusing a few shapes avoids repeated recompiles.)
-# [AI] The optimizer treats tiny tensors (< 1024 elements) and larger ones through different code paths (in the
-# [AI] distributed case: all-reduce of full tensors vs. sharded reduce-scatter), so tests cover one of each.
-# [AI] Muon needs 2D matrices; wide (rows < cols) and tall (rows > cols) take different orientations in the
-# [AI] polar iteration, so both are covered.
+"""
+[AI] (torch.compile specializes on tensor shapes, so reusing a few shapes avoids repeated recompiles.)
+The optimizer treats tiny tensors (< 1024 elements) and larger ones through different code paths (in the
+distributed case: all-reduce of full tensors vs. sharded reduce-scatter), so tests cover one of each.
+Muon needs 2D matrices; wide (rows < cols) and tall (rows > cols) take different orientations in the
+polar iteration, so both are covered.
+"""
 ADAMW_SMALL_SHAPE = (48,)        # numel < 1024 path
 ADAMW_LARGE_SHAPE = (1024, 4)    # numel >= 1024 path
 MUON_WIDE_SHAPE = (32, 64)
 MUON_TALL_SHAPE = (64, 32)
 
 
-# [AI] Test helper: builds a fixed, seeded set of parameters and the matching optimizer param groups. Groups of
-# [AI] same-shaped Muon params are stacked together by the optimizer for efficiency, hence 3 wide and 2 tall
-# [AI] matrices. Fixed seeds make runs reproducible; `offset` shifts all values (used to start away from a target).
+"""
+[AI] Test helper: builds a fixed, seeded set of parameters and the matching optimizer param groups. Groups of
+same-shaped Muon params are stacked together by the optimizer for efficiency, hence 3 wide and 2 tall
+matrices. Fixed seeds make runs reproducible; `offset` shifts all values (used to start away from a target).
+"""
 def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     """The menagerie: small/large AdamW params, wide/tall Muon stacks."""
     # [AI] a private, seeded GPU random generator, so results don't depend on global RNG state
@@ -68,10 +74,12 @@ def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     return params, groups
 
 
-# [AI] Correctness oracle: our fused, compiled AdamW must produce the same parameters as PyTorch's reference
-# [AI] torch.optim.AdamW given identical gradients and hyperparameters (10 steps from identical starts). Both use
-# [AI] decoupled weight decay (decay applied to the weights, not folded into the gradient). Tolerances allow for
-# [AI] float rounding differences, not for algorithmic ones. A mismatch would mean subtly wrong training.
+"""
+[AI] Correctness oracle: our fused, compiled AdamW must produce the same parameters as PyTorch's reference
+torch.optim.AdamW given identical gradients and hyperparameters (10 steps from identical starts). Both use
+decoupled weight decay (decay applied to the weights, not folded into the gradient). Tolerances allow for
+float rounding differences, not for algorithmic ones. A mismatch would mean subtly wrong training.
+"""
 def test_adamw_matches_torch_reference():
     """Our fused AdamW must agree with torch.optim.AdamW (both decoupled wd)."""
     hypers = dict(lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
@@ -88,9 +96,11 @@ def test_adamw_matches_torch_reference():
     torch.testing.assert_close(p_ours, p_ref, rtol=1e-5, atol=1e-6)
 
 
-# [AI] Reproducibility: with identical init and identical gradients, two optimizer runs must agree EXACTLY
-# [AI] (torch.equal, bit for bit), not just approximately. This guards against nondeterminism in the fused
-# [AI] kernels / stacking logic, which would make experiments impossible to repeat or debug.
+"""
+[AI] Reproducibility: with identical init and identical gradients, two optimizer runs must agree EXACTLY
+(torch.equal, bit for bit), not just approximately. This guards against nondeterminism in the fused
+kernels / stacking logic, which would make experiments impossible to repeat or debug.
+"""
 def test_determinism():
     """Two identical runs must produce bitwise identical parameters."""
     results = []
@@ -107,10 +117,12 @@ def test_determinism():
         assert torch.equal(pa, pb)
 
 
-# [AI] End-to-end sanity for ALL param types: minimize f(p) = ||p - target||^2, whose gradient is 2(p - target),
-# [AI] starting from a point offset from the target. After 50 steps every parameter (AdamW and Muon alike) should
-# [AI] be at least 2x closer to the target and stay finite (no NaN/inf). This catches sign errors and broken
-# [AI] learning-rate / update scaling that the bitwise-determinism test cannot see.
+"""
+[AI] End-to-end sanity for ALL param types: minimize f(p) = ||p - target||^2, whose gradient is 2(p - target),
+starting from a point offset from the target. After 50 steps every parameter (AdamW and Muon alike) should
+be at least 2x closer to the target and stay finite (no NaN/inf). This catches sign errors and broken
+learning-rate / update scaling that the bitwise-determinism test cannot see.
+"""
 def test_convergence():
     """Optimizing distance-to-target must actually approach the target."""
     targets_params, _ = make_params_and_groups(seed=999)
@@ -130,12 +142,14 @@ def test_convergence():
         assert torch.isfinite(params[i]).all()
 
 
-# [AI] Muon has no simple reference implementation, so we test its defining property directly. With lr=1,
-# [AI] momentum=0, weight_decay=0 and zero-initialised parameters, one step makes p == -update, so we can read the
-# [AI] update off the parameter. A gradient from a random (full-rank) matrix has widely spread singular values;
-# [AI] after orthogonalization they should be bunched near 1 (their max/min ratio under 4). The iteration is
-# [AI] deliberately approximate (not an exact SVD), and the NorMuon variance reduction rescales magnitudes,
-# [AI] hence the loose band and normalizing by the mean singular value.
+"""
+[AI] Muon has no simple reference implementation, so we test its defining property directly. With lr=1,
+momentum=0, weight_decay=0 and zero-initialised parameters, one step makes p == -update, so we can read the
+update off the parameter. A gradient from a random (full-rank) matrix has widely spread singular values;
+after orthogonalization they should be bunched near 1 (their max/min ratio under 4). The iteration is
+deliberately approximate (not an exact SVD), and the NorMuon variance reduction rescales magnitudes,
+hence the loose band and normalizing by the mean singular value.
+"""
 def test_muon_update_is_orthogonalized():
     """
     The very first Muon update (zero momentum state) of a full-rank gradient

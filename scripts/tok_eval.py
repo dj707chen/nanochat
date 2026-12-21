@@ -1,22 +1,26 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Evaluate compression ratio of the tokenizer.
 """
 
-# [AI] OVERVIEW: evaluates how well tokenizers COMPRESS text. Compression ratio = (number of UTF-8 bytes of the
-# [AI] text) / (number of tokens it is encoded into). Higher means each token carries more text, so the same
-# [AI] document needs fewer tokens: sequences are shorter (cheaper to train on / run, and more text fits in the
-# [AI] context window). We compare our tokenizer ("ours", trained by tok_train.py) against OpenAI's GPT-2 and
-# [AI] GPT-4 (cl100k_base) tokenizers on several kinds of text: English news, Korean, code, LaTeX math, science
-# [AI] prose and samples of our own training/validation data.
-# [AI] Caveat: a bigger vocabulary naturally compresses better, so compare ratios together with vocab sizes
-# [AI] (printed below).
+"""
+[AI] OVERVIEW: evaluates how well tokenizers COMPRESS text. Compression ratio = (number of UTF-8 bytes of the
+text) / (number of tokens it is encoded into). Higher means each token carries more text, so the same
+document needs fewer tokens: sequences are shorter (cheaper to train on / run, and more text fits in the
+context window). We compare our tokenizer ("ours", trained by tok_train.py) against OpenAI's GPT-2 and
+GPT-4 (cl100k_base) tokenizers on several kinds of text: English news, Korean, code, LaTeX math, science
+prose and samples of our own training/validation data.
+Caveat: a bigger vocabulary naturally compresses better, so compare ratios together with vocab sizes
+(printed below).
+"""
 from nanochat.tokenizer import get_tokenizer, RustBPETokenizer
 from nanochat.dataset import parquets_iter_batched
 
 # Random text I got from a random website this morning
-# [AI] Hand-picked test documents. The "r" prefix makes them raw strings so backslashes (LaTeX, regexes) are
-# [AI] kept.
+"""
+[AI] Hand-picked test documents. The "r" prefix makes them raw strings so backslashes (LaTeX, regexes) are
+kept.
+"""
 news_text = r"""
 (Washington, D.C., July 9, 2025)- Yesterday, Mexico’s National Service of Agro-Alimentary Health, Safety, and Quality (SENASICA) reported a new case of New World Screwworm (NWS) in Ixhuatlan de Madero, Veracruz in Mexico, which is approximately 160 miles northward of the current sterile fly dispersal grid, on the eastern side of the country and 370 miles south of the U.S./Mexico border. This new northward detection comes approximately two months after northern detections were reported in Oaxaca and Veracruz, less than 700 miles away from the U.S. border, which triggered the closure of our ports to Mexican cattle, bison, and horses on May 11, 2025.
 
@@ -155,9 +159,11 @@ Photosynthesis is a photochemical energy transduction process in which light-har
 """.strip()
 
 # The tokenizer was trained on data from earlier shards, so it has seen this data
-# [AI] Also measure on a batch of real dataset documents (the first row group of the first training shard, and
-# [AI] the validation shard). The training shard was seen while training the tokenizer, so the val split is the
-# [AI] fairer estimate of compression on new data.
+"""
+[AI] Also measure on a batch of real dataset documents (the first row group of the first training shard, and
+the validation shard). The training shard was seen while training the tokenizer, so the val split is the
+fairer estimate of compression on new data.
+"""
 train_docs = next(parquets_iter_batched(split="train"))
 train_text = "\n".join(train_docs)
 val_docs = next(parquets_iter_batched(split="val"))
@@ -184,8 +190,10 @@ vocab_sizes = {}
 for tokenizer_name in ["gpt2", "gpt4", "ours"]:
 
     if tokenizer_name == "gpt2":
-        # [AI] from_pretrained loads the reference tokenizers published via tiktoken ("gpt2": ~50k vocab,
-        # [AI] "cl100k_base" = the GPT-4 tokenizer: ~100k vocab). get_tokenizer() loads ours from disk.
+        """
+        [AI] from_pretrained loads the reference tokenizers published via tiktoken ("gpt2": ~50k vocab,
+        "cl100k_base" = the GPT-4 tokenizer: ~100k vocab). get_tokenizer() loads ours from disk.
+        """
         tokenizer = RustBPETokenizer.from_pretrained("gpt2") # gpt-2 base model tokenizer
     elif tokenizer_name == "gpt4":
         tokenizer = RustBPETokenizer.from_pretrained("cl100k_base") # gpt-4 base model tokenizer
@@ -222,9 +230,11 @@ print(f"GPT-2: {vocab_sizes['gpt2']}")
 print(f"GPT-4: {vocab_sizes['gpt4']}")
 print(f"Ours: {vocab_sizes['ours']}")
 
-# [AI] Prints one table per baseline: for each text, token counts and ratios side by side, which tokenizer wins,
-# [AI] and the relative saving of ours in tokens: (baseline_tokens - our_tokens) / baseline_tokens * 100
-# [AI] (positive = ours needs fewer tokens).
+"""
+[AI] Prints one table per baseline: for each text, token counts and ratios side by side, which tokenizer wins,
+and the relative saving of ours in tokens: (baseline_tokens - our_tokens) / baseline_tokens * 100
+(positive = ours needs fewer tokens).
+"""
 def print_comparison(baseline_name, baseline_results, ours_results, all_text):
     """Print comparison table between baseline tokenizer and ours."""
     print(f"\nComparison with {baseline_name}:")

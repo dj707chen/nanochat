@@ -185,3 +185,39 @@ Every comment I added now starts with the tag `[AI]`, for example `# [AI] Create
 - **How I found them:** a script compared each file with `git HEAD` line by line. It tagged only lines that are new, and warned if an original line had changed. It reported no warnings after the `optim.py` fix.
 - **Re-check:** the code is still identical to `HEAD` (AST check on Python, comment-stripped diff on shell), and 2,782 added lines carry the tag, with none left untagged.
 - **Removing them:** `git diff` shows exactly which lines are new. To drop all added comments in one go, run `git checkout -- <file>` on a file, since nothing but comments changed.
+## Ask
+
+For multiple line comments, use docstring """
+
+## Sonnet 5.5's response
+
+Every multi-line comment I added in the Python files is now a `"""` block, and the tag moved to the first line, for example:
+
+```python
+"""
+[AI] RMSNorm: y = x / sqrt(mean(x^2) + eps), computed over the last dim (C). Unlike LayerNorm it does not
+subtract the mean, ...
+"""
+def norm(x):
+```
+
+- **How much changed:** 35 Python files, about 720 multi-line `# [AI]` blocks. Single-line comments, trailing comments and the original comments stay as `#`.
+- **Legend:** the top-of-file note now reads `comments and """ blocks tagged "[AI]" were added later ...`.
+- **Shell scripts:** unchanged, because shell has no docstring syntax.
+
+**Blocks that stay as `#` (12 of them).** A string statement can't go in these places:
+- inside a call or literal, such as the `dict(...)` list in `tests/test_optim.py` and the keyword arguments in `fp8.py` and `dev/repackage_data_reference.py`;
+- right before `except` (`flash_attention.py`);
+- right before an existing docstring or string constant, where it would take over `__doc__` (the `optim.py` blocks);
+- blocks full of regex backslashes (`tokenizer.py`'s `SPLIT_PATTERN`, `common.py`, `chat_eval.py`).
+
+I also hoisted blocks that sat between a decorator and its `def` (for example `@torch.no_grad()`) above the decorator, because a string there is a syntax error.
+
+**How I verified.**
+- **Check:** I compared each file against the original code from before any comments, ignoring the new `[AI]` string statements. All 35 files match. Original docstrings are untouched.
+- **Compile and run:** the files compile with warnings treated as errors (so no invalid-escape warnings). The modules import, and a small GPT runs a forward and backward pass.
+- **Not run:** `pytest` isn't installed.
+
+**Two side effects of the conversion.**
+- A `"""` block that is the first statement of a function, class or module with no docstring now becomes its `__doc__`. For example, `norm.__doc__` starts with `[AI] Shape-preserving...`. Existing docstrings are never replaced.
+- Bare string statements produce no bytecode, so there is no runtime cost.

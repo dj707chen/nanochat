@@ -1,21 +1,25 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Evaluate the Chat model on HumanEval dataset.
 Btw this dataset is a misnomer and has nothing to do with humans.
 It is a coding benchmark.
 """
 
-# [AI] HumanEval: 164 hand-written Python programming problems. Each gives a function signature + docstring (the
-# [AI] "prompt"); the model must write the function body. A GENERATIVE task graded by EXECUTION: we run the
-# [AI] model's code together with the problem's unit tests in a subprocess and count the problem as solved if all
-# [AI] tests pass ("functional correctness", the basis of the pass@k metric: k samples per problem, solved if any
-# [AI] passes).
+"""
+[AI] HumanEval: 164 hand-written Python programming problems. Each gives a function signature + docstring (the
+"prompt"); the model must write the function body. A GENERATIVE task graded by EXECUTION: we run the
+model's code together with the problem's unit tests in a subprocess and count the problem as solved if all
+tests pass ("functional correctness", the basis of the pass@k metric: k samples per problem, solved if any
+passes).
+"""
 import re
 from nanochat.execution import execute_code
 from tasks.common import Task, load_hub_dataset
 
-# [AI] The model's code may omit imports that the original prompt had at the top, so we copy them from the
-# [AI] prompt.
+"""
+[AI] The model's code may omit imports that the original prompt had at the top, so we copy them from the
+prompt.
+"""
 def extract_imports(prompt):
     """Extract import statements from the beginning of a code block."""
     imports = []
@@ -43,8 +47,10 @@ def extract_program(completion):
     """
     # Try to find markdown code blocks (```python or just ```)
     # Match ```python\n...\n``` or ```\n...\n```
-    # [AI] Non-greedy (.*?) with re.DOTALL ('.' also matches newlines) captures the code between the opening
-    # [AI] fence (with an optional "python" tag) and the next closing fence.
+    """
+    [AI] Non-greedy (.*?) with re.DOTALL ('.' also matches newlines) captures the code between the opening
+    fence (with an optional "python" tag) and the next closing fence.
+    """
     pattern = r'```(?:python)?\s*\n(.*?)\n```'
     matches = re.findall(pattern, completion, re.DOTALL)
 
@@ -78,15 +84,19 @@ class HumanEval(Task):
         solution = row['canonical_solution'] # the correct continuation of the program
         entry_point = row['entry_point'] # the function to check
         test = row['test'] # the test cases
-        # [AI] The reference answer: the prompt (signature + docstring) followed by the canonical body, i.e. a
-        # [AI] full function.
+        """
+        [AI] The reference answer: the prompt (signature + docstring) followed by the canonical body, i.e. a
+        full function.
+        """
         complete_solution = f"{prompt}\n{solution}"
         messages = [
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": complete_solution},
         ]
-        # [AI] Extra keys needed at grading time: the function name to test and the test code (defines
-        # [AI] check(candidate)).
+        """
+        [AI] Extra keys needed at grading time: the function name to test and the test code (defines
+        check(candidate)).
+        """
         conversation = {
             "messages": messages,
             "entry_point": entry_point, # needed during evaluation
@@ -94,9 +104,11 @@ class HumanEval(Task):
         }
         return conversation
 
-    # [AI] Build one runnable Python program: imports from the prompt + the model's function + the unit tests + a
-    # [AI] call that runs the tests against the function. If an assertion fails or the code crashes, the run
-    # [AI] fails.
+    """
+    [AI] Build one runnable Python program: imports from the prompt + the model's function + the unit tests + a
+    call that runs the tests against the function. If an assertion fails or the code crashes, the run
+    fails.
+    """
     def evaluate(self, conversation, completion):
         """ Given (conversation, completion), return boolean success of the completion. """
         # the prompt will contain the imports and the function signature
@@ -104,8 +116,10 @@ class HumanEval(Task):
         # the completion will usually contain the whole function
         # but not always with the needed imports, so we manually append them
         completion_code = extract_program(completion)
-        # [AI] The pieces are concatenated into one source string; the "test" field defines `check(candidate)`
-        # [AI] with asserts, so appending check(<entry_point>) runs those asserts against the model's function.
+        """
+        [AI] The pieces are concatenated into one source string; the "test" field defines `check(candidate)`
+        with asserts, so appending check(<entry_point>) runs those asserts against the model's function.
+        """
         program = (
             imports
             + "\n\n"
@@ -115,9 +129,11 @@ class HumanEval(Task):
             + "\n"
             + f"check({conversation['entry_point']})"
         )
-        # [AI] nanochat.execution.execute_code runs the program in a separate, restricted subprocess with a
-        # [AI] timeout and memory limit (protects against infinite loops and accidental destructive calls; it is
-        # [AI] NOT a security sandbox against malicious code). The result says whether it exited successfully.
+        """
+        [AI] nanochat.execution.execute_code runs the program in a separate, restricted subprocess with a
+        timeout and memory limit (protects against infinite loops and accidental destructive calls; it is
+        NOT a security sandbox against malicious code). The result says whether it exited successfully.
+        """
         result = execute_code(program)
         success = result.success
         return success

@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Distributed dataloaders for pretraining.
 
@@ -23,10 +23,12 @@ import pyarrow.parquet as pq
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
 
-# [AI] INTENT: the lowest layer of the pipeline -- an endless stream of raw-text document batches read from the
-# [AI] parquet shards (see dataset.py), already split between DDP ranks and resumable from a saved position.
-# [AI] CONCEPT: pretraining data is just a long stream of documents. The stream is infinite (we loop over the
-# [AI] data for multiple epochs); training length is decided by the training script, not by the data running out.
+"""
+[AI] INTENT: the lowest layer of the pipeline -- an endless stream of raw-text document batches read from the
+parquet shards (see dataset.py), already split between DDP ranks and resumable from a saved position.
+CONCEPT: pretraining data is just a long stream of documents. The stream is infinite (we loop over the
+data for multiple epochs); training length is decided by the training script, not by the data running out.
+"""
 def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
@@ -43,8 +45,10 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     assert len(parquet_paths) != 0, "No dataset parquet files found, did you run dataset.py?"
     parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
 
-    # [AI] Resume state = (which parquet file, which row group, which epoch). If we are not resuming, start at the
-    # [AI] first file; resume_rg_idx=None means 'start from this rank's first row group'.
+    """
+    [AI] Resume state = (which parquet file, which row group, which epoch). If we are not resuming, start at the
+    first file; resume_rg_idx=None means 'start from this rank's first row group'.
+    """
     resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
     resume_rg_idx = resume_state_dict["rg_idx"] if resume_state_dict is not None else None
     resume_epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
@@ -52,18 +56,22 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     pq_idx = resume_pq_idx
     epoch = resume_epoch
 
-    # [AI] Outer loop = one pass over the dataset (an epoch). `first_pass` ensures the resume position is only used
-    # [AI] for the very first epoch; later epochs restart from file 0.
+    """
+    [AI] Outer loop = one pass over the dataset (an epoch). `first_pass` ensures the resume position is only used
+    for the very first epoch; later epochs restart from file 0.
+    """
     while True:  # iterate infinitely (multi-epoch)
         pq_idx = resume_pq_idx if first_pass else 0
         while pq_idx < len(parquet_paths):
             filepath = parquet_paths[pq_idx]
             pf = pq.ParquetFile(filepath)
             # Start from resume point if resuming on same file, otherwise from DDP rank
-            # [AI] Resuming mid-file. The saved rg_idx came from whichever rank wrote the checkpoint; dividing by
-            # [AI] world size recovers the 'round' of strided reads, and +1 moves past it so we don't replay
-            # [AI] data. This is approximate: documents that were read into the loader's buffer but not yet
-            # [AI] trained on are skipped, and the position is only meaningful if world_size is unchanged.
+            """
+            [AI] Resuming mid-file. The saved rg_idx came from whichever rank wrote the checkpoint; dividing by
+            world size recovers the 'round' of strided reads, and +1 moves past it so we don't replay
+            data. This is approximate: documents that were read into the loader's buffer but not yet
+            trained on are skipped, and the position is only meaningful if world_size is unchanged.
+            """
             if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
                 base_idx = resume_rg_idx // ddp_world_size
                 base_idx += 1  # advance by 1 so we don't repeat data after resuming
@@ -79,28 +87,34 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
                 # [AI] Disk read + decompress of one row group (a chunk of many documents).
                 rg = pf.read_row_group(rg_idx)
                 batch = rg.column('text').to_pylist()
-                # [AI] Hand documents to the tokenizer in small batches (default 128) so tokenization can be
-                # [AI] multi-threaded and the downstream buffer fills in modest increments. The state tuple lets
-                # [AI] the training script save a checkpoint-able position along with each batch.
+                """
+                [AI] Hand documents to the tokenizer in small batches (default 128) so tokenization can be
+                multi-threaded and the downstream buffer fills in modest increments. The state tuple lets
+                the training script save a checkpoint-able position along with each batch.
+                """
                 for i in range(0, len(batch), tokenizer_batch_size):
                     yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
-                # [AI] Stride by world_size: the other ranks read the row groups in between, so no document is
-                # [AI] seen twice per epoch.
+                """
+                [AI] Stride by world_size: the other ranks read the row groups in between, so no document is
+                seen twice per epoch.
+                """
                 rg_idx += ddp_world_size
             pq_idx += 1
         first_pass = False
         epoch += 1
 
 
-# [AI] INTENT: yield training batches (inputs, targets, resume_state) of fixed shape (B, T), already on `device`.
-# [AI] CONCEPT (next-token prediction): a language model is trained to predict token t+1 from tokens <= t, so
-# [AI] `targets` is just `inputs` shifted left by one position. B = rows per batch (per rank), T = sequence length.
-# [AI] CONCEPT (packing): documents have wildly different lengths but the model wants rectangular (B, T) tensors.
-# [AI] Rather than padding short docs (wasted compute), we pack several documents back-to-back into each row.
-# [AI] Pipeline: parquet row groups -> text batches -> tokenize (+BOS) -> doc_buffer -> best-fit pack -> pinned
-# [AI] CPU buffer -> one async copy to GPU.
-# [AI] Args: buffer_size = how many tokenized docs to hold as candidates for best-fit (bigger = tighter packing,
-# [AI] but more memory and a longer Python scan per placement); tokenizer_threads/batch_size control tokenization.
+"""
+[AI] INTENT: yield training batches (inputs, targets, resume_state) of fixed shape (B, T), already on `device`.
+CONCEPT (next-token prediction): a language model is trained to predict token t+1 from tokens <= t, so
+`targets` is just `inputs` shifted left by one position. B = rows per batch (per rank), T = sequence length.
+CONCEPT (packing): documents have wildly different lengths but the model wants rectangular (B, T) tensors.
+Rather than padding short docs (wasted compute), we pack several documents back-to-back into each row.
+Pipeline: parquet row groups -> text batches -> tokenize (+BOS) -> doc_buffer -> best-fit pack -> pinned
+CPU buffer -> one async copy to GPU.
+Args: buffer_size = how many tokenized docs to hold as candidates for best-fit (bigger = tighter packing,
+but more memory and a longer Python scan per placement); tokenizer_threads/batch_size control tokenization.
+"""
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
@@ -135,9 +149,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     doc_buffer = []
     pq_idx, rg_idx, epoch = 0, 0, 1
 
-    # [AI] Pull one text batch, tokenize it (prepending BOS to each doc, using a multi-threaded tokenizer), and
-    # [AI] add the token lists to doc_buffer. nonlocal: also remember the stream position so it can be saved for
-    # [AI] resumption.
+    """
+    [AI] Pull one text batch, tokenize it (prepending BOS to each doc, using a multi-threaded tokenizer), and
+    add the token lists to doc_buffer. nonlocal: also remember the stream position so it can be saved for
+    resumption.
+    """
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch
         doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
@@ -145,10 +161,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         for tokens in token_lists:
             doc_buffer.append(tokens)
 
-    # [AI] PERFORMANCE: allocate all batch memory once, outside the loop, instead of creating new tensors per step.
-    # [AI] One flat host buffer holds inputs then targets so they can be shipped to the GPU in a SINGLE copy.
-    # [AI] pin_memory=True (CUDA only) allocates page-locked host RAM, which the GPU can DMA from directly; that is
-    # [AI] what makes the non_blocking=True host-to-device copy below genuinely asynchronous.
+    """
+    [AI] PERFORMANCE: allocate all batch memory once, outside the loop, instead of creating new tensors per step.
+    One flat host buffer holds inputs then targets so they can be shipped to the GPU in a SINGLE copy.
+    pin_memory=True (CUDA only) allocates page-locked host RAM, which the GPU can DMA from directly; that is
+    what makes the non_blocking=True host-to-device copy below genuinely asynchronous.
+    """
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
     use_cuda = device == "cuda"
@@ -161,8 +179,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     # [AI] Views share storage with the flat buffers (no copies); view(B, T) gives the 2-D shape.
     cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
     cpu_targets = cpu_buffer[B * T:].view(B, T)
-    # [AI] These GPU views are what we yield. NOTE: the same tensors are overwritten in place on the next
-    # [AI] iteration, so a consumer must not hold on to them across steps without cloning.
+    """
+    [AI] These GPU views are what we yield. NOTE: the same tensors are overwritten in place on the next
+    iteration, so a consumer must not hold on to them across steps without cloning.
+    """
     inputs = gpu_buffer[:B * T].view(B, T)
     targets = gpu_buffer[B * T:].view(B, T)
 
@@ -181,11 +201,13 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 remaining = row_capacity - pos
 
                 # Find largest doc that fits entirely
-                # [AI] BEST-FIT: scan all buffered docs and choose the LONGEST one that still fits entirely in
-                # [AI] `remaining`. Placing big docs first and filling the gaps with smaller ones leaves little
-                # [AI] unused space and avoids cutting documents. Cost: an O(buffer_size) pure-Python scan per
-                # [AI] placed document (CPU work done synchronously in the consumer's thread; there is no
-                # [AI] prefetch thread here).
+                """
+                [AI] BEST-FIT: scan all buffered docs and choose the LONGEST one that still fits entirely in
+                `remaining`. Placing big docs first and filling the gaps with smaller ones leaves little
+                unused space and avoids cutting documents. Cost: an O(buffer_size) pure-Python scan per
+                placed document (CPU work done synchronously in the consumer's thread; there is no
+                prefetch thread here).
+                """
                 best_idx = -1
                 best_len = 0
                 for i, doc in enumerate(doc_buffer):
@@ -201,33 +223,41 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
                 else:
-                    # [AI] Nothing fits whole. We must still fill the row exactly (no padding), so cut one doc to
-                    # [AI] size. Choosing the SHORTEST doc minimizes the discarded tail (len(doc) - remaining),
-                    # [AI] since every buffered doc is longer than `remaining`. The cut-off tail is thrown away;
-                    # [AI] this is the source of the cropped-token waste mentioned in the module docstring.
-                    # [AI] Because docs start with BOS, every row begins with BOS.
+                    """
+                    [AI] Nothing fits whole. We must still fill the row exactly (no padding), so cut one doc to
+                    size. Choosing the SHORTEST doc minimizes the discarded tail (len(doc) - remaining),
+                    since every buffered doc is longer than `remaining`. The cut-off tail is thrown away;
+                    this is the source of the cropped-token waste mentioned in the module docstring.
+                    Because docs start with BOS, every row begins with BOS.
+                    """
                     # No doc fits - crop shortest in buffer to fill remaining and minimize waste
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
-        # [AI] Shift-by-one: at position t the input is token t and the target is token t+1. Two strided copies
-        # [AI] into the pinned staging buffer (CPU-side, fast memcpy) ...
+        """
+        [AI] Shift-by-one: at position t the input is token t and the target is token t+1. Two strided copies
+        into the pinned staging buffer (CPU-side, fast memcpy) ...
+        """
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
 
-        # [AI] Snapshot of the data-stream position (last row group pulled into the buffer) so the training
-        # [AI] script can store it in a checkpoint and resume near here. Approximate because of the read-ahead in
-        # [AI] doc_buffer.
+        """
+        [AI] Snapshot of the data-stream position (last row group pulled into the buffer) so the training
+        script can store it in a checkpoint and resume near here. Approximate because of the read-ahead in
+        doc_buffer.
+        """
         state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
         # Single HtoD copy into persistent GPU buffer and yield
-        # [AI] ... then ONE host->device transfer for inputs+targets together. With a pinned source and
-        # [AI] non_blocking=True the call returns immediately and the copy is queued on the current CUDA stream,
-        # [AI] so it is ordered before later kernels in that stream and can overlap with CPU-side work. On
-        # [AI] cpu/mps this is an ordinary copy.
+        """
+        [AI] ... then ONE host->device transfer for inputs+targets together. With a pinned source and
+        non_blocking=True the call returns immediately and the copy is queued on the current CUDA stream,
+        so it is ordered before later kernels in that stream and can overlap with CPU-side work. On
+        cpu/mps this is an ordinary copy.
+        """
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, state_dict
 

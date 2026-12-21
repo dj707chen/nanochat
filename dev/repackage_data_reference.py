@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Repackage a given dataset into simple parquet shards:
 
@@ -26,15 +26,17 @@ dataset preparation and it is not used during the project runtime.
 (For that reason, it imports `datasets`, which is not a nanochat
 dependency - pip install it ad hoc if you actually want to run this.)
 """
-# [AI] -----------------------------------------------------------------------------
-# [AI] OVERVIEW: pretraining needs a huge pile of plain text. Public datasets come in awkward formats (different
-# [AI] column names, token ids instead of text, arbitrary ordering, huge files). This one-off script converts a
-# [AI] source dataset into a uniform layout: a folder of "shards" (shard_00000.parquet, shard_00001.parquet, ...),
-# [AI] each holding a single column called "text" with ~250M characters of documents. Uniform, shuffled,
-# [AI] similarly-sized shards let nanochat download only as many shards as a run needs (python -m
-# [AI] nanochat.dataset -n 8) and stream them in order during training.
-# [AI] Parquet = a compressed columnar file format; a "row group" is a chunk of rows inside the file that can be
-# [AI] read independently, which is what makes streaming/sharding across GPUs convenient.
+"""
+[AI] -----------------------------------------------------------------------------
+OVERVIEW: pretraining needs a huge pile of plain text. Public datasets come in awkward formats (different
+column names, token ids instead of text, arbitrary ordering, huge files). This one-off script converts a
+source dataset into a uniform layout: a folder of "shards" (shard_00000.parquet, shard_00001.parquet, ...),
+each holding a single column called "text" with ~250M characters of documents. Uniform, shuffled,
+similarly-sized shards let nanochat download only as many shards as a run needs (python -m
+nanochat.dataset -n 8) and stream them in order during training.
+Parquet = a compressed columnar file format; a "row group" is a chunk of rows inside the file that can be
+read independently, which is what makes streaming/sharding across GPUs convenient.
+"""
 import os
 import time
 
@@ -50,9 +52,11 @@ dataset_tag = "climbmix"
 upload_to_hf = True
 
 # Dataset configurations:
-# [AI] Each branch fills in the same variables so that the rest of the script is dataset-agnostic:
-# [AI] dataset_kwargs (how to load), data_column_name (where the document lives), tokenizer (to decode token ids
-# [AI] back into text if the dataset ships pre-tokenized, else None), and names for the output/upload.
+"""
+[AI] Each branch fills in the same variables so that the rest of the script is dataset-agnostic:
+dataset_kwargs (how to load), data_column_name (where the document lives), tokenizer (to decode token ids
+back into text if the dataset ships pre-tokenized, else None), and names for the output/upload.
+"""
 if dataset_tag == "fineweb_edu":
     dataset_kwargs = {
         "path": "HuggingFaceFW/fineweb-edu",
@@ -66,8 +70,10 @@ if dataset_tag == "fineweb_edu":
     upload_tag = "fineweb-edu-100b-shuffle"
 
 elif dataset_tag == "climbmix":
-    # [AI] ClimbMix ships as lists of integer token ids (GPT-2 BPE), not text. We decode them back to text so that
-    # [AI] nanochat can train its own tokenizer and re-tokenize with it (the original token ids are useless to us).
+    """
+    [AI] ClimbMix ships as lists of integer token ids (GPT-2 BPE), not text. We decode them back to text so that
+    nanochat can train its own tokenizer and re-tokenize with it (the original token ids are useless to us).
+    """
     import tiktoken # the ClimbMix data is stored tokenized with GPT-2 tokenizer
     dataset_kwargs = {
         "path": "nvidia/Nemotron-ClimbMix",
@@ -86,9 +92,11 @@ else:
 ds = load_dataset(**dataset_kwargs)
 
 # Shuffle to scramble the order
-# [AI] Why shuffle: source datasets can be ordered (by crawl date, source, quality bucket...). Shuffling
-# [AI] with a fixed seed makes every shard a representative sample of the whole corpus, so training on just the
-# [AI] first N shards (as the scripts do) sees a similar distribution to using all of them, and it is reproducible.
+"""
+[AI] Why shuffle: source datasets can be ordered (by crawl date, source, quality bucket...). Shuffling
+with a fixed seed makes every shard a representative sample of the whole corpus, so training on just the
+first N shards (as the scripts do) sees a similar distribution to using all of them, and it is reproducible.
+"""
 ds = ds.shuffle(seed=42)
 ndocs = len(ds) # total number of documents to process
 # [AI] (only used for the progress / time-remaining estimate printed after each shard)
@@ -100,14 +108,18 @@ output_dir = f"/home/ubuntu/.cache/nanochat/base_data_{output_dirname}"
 os.makedirs(output_dir, exist_ok=True)
 
 # Write to parquet files
-# [AI] A shard is closed once it holds >= 250M characters of text (~100MB after zstd compression, as noted in the
-# [AI] docstring). Sizing shards by characters rather than documents keeps shard sizes similar when documents
-# [AI] vary in length.
+"""
+[AI] A shard is closed once it holds >= 250M characters of text (~100MB after zstd compression, as noted in the
+docstring). Sizing shards by characters rather than documents keeps shard sizes similar when documents
+vary in length.
+"""
 chars_per_shard = 250_000_000
 row_group_size = 1024 # HF uses 1000 but we use multiple of 2, nicer for distributed data loader later
-# [AI] (as the comment says, a power of two is friendlier to a distributed loader that splits row groups
-# [AI] across GPU ranks; the loader itself lives in nanochat/dataset.py)
-# [AI] running state for the shard currently being filled, plus global counters for the ETA print-out
+"""
+[AI] (as the comment says, a power of two is friendlier to a distributed loader that splits row groups
+across GPU ranks; the loader itself lives in nanochat/dataset.py)
+running state for the shard currently being filled, plus global counters for the ETA print-out
+"""
 shard_docs = []
 shard_index = 0
 shard_characters = 0
@@ -121,9 +133,11 @@ for doc in ds:
     # [AI] (token ids -> text for ClimbMix; unchanged text for FineWeb-Edu)
     shard_docs.append(text)
     shard_characters += len(text)
-    # [AI] Only cut a shard when BOTH conditions hold: enough characters, and the document count is an exact
-    # [AI] multiple of row_group_size so that every row group in the file is completely full (no ragged last
-    # [AI] row group). Documents aren't split across shards. The shard may therefore slightly exceed 250M chars.
+    """
+    [AI] Only cut a shard when BOTH conditions hold: enough characters, and the document count is an exact
+    multiple of row_group_size so that every row group in the file is completely full (no ragged last
+    row group). Documents aren't split across shards. The shard may therefore slightly exceed 250M chars.
+    """
     collected_enough_chars = shard_characters >= chars_per_shard
     docs_multiple_of_row_group_size = len(shard_docs) % row_group_size == 0
     if collected_enough_chars and docs_multiple_of_row_group_size: # leads to ~100MB of text (compressed)
@@ -156,13 +170,17 @@ for doc in ds:
         shard_docs = []
         shard_characters = 0
         shard_index += 1
-        # [AI] (state for the next shard is reset just above; the shard index advances so the next file is
-        # [AI] shard_{index:05d}.parquet, zero-padded so that files sort lexicographically in order)
+        """
+        [AI] (state for the next shard is reset just above; the shard index advances so the next file is
+        shard_{index:05d}.parquet, zero-padded so that files sort lexicographically in order)
+        """
 
 # [AI] (Any leftover documents at the very end that never fill a complete shard are simply not written.)
 # Demonstration of how the data was later uploaded to HuggingFace
-# [AI] Upload with huggingface_hub: upload_large_folder is designed for many big files, uploading in chunks and
-# [AI] being resumable. The token comes from the HF_TOKEN environment variable so no secrets live in the script.
+"""
+[AI] Upload with huggingface_hub: upload_large_folder is designed for many big files, uploading in chunks and
+being resumable. The token comes from the HF_TOKEN environment variable so no secrets live in the script.
+"""
 if upload_to_hf:
     from huggingface_hub import HfApi
     token = os.getenv("HF_TOKEN")

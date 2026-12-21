@@ -1,24 +1,30 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 The ARC dataset from Allen AI.
 https://huggingface.co/datasets/allenai/ai2_arc
 """
 
-# [AI] ARC (AI2 Reasoning Challenge): grade-school science multiple-choice questions. 'ARC-Easy' vs
-# [AI] 'ARC-Challenge' is a difficulty split. It is a CATEGORICAL task: graded by comparing logits of the answer
-# [AI] letters, not by generating text. Chance level is ~25% (most questions have 4 options).
+"""
+[AI] ARC (AI2 Reasoning Challenge): grade-school science multiple-choice questions. 'ARC-Easy' vs
+'ARC-Challenge' is a difficulty split. It is a CATEGORICAL task: graded by comparing logits of the answer
+letters, not by generating text. Chance level is ~25% (most questions have 4 options).
+"""
 from tasks.common import Task, load_hub_dataset, render_mc
 
-# [AI] Each example is converted to a conversation: user = formatted multiple-choice prompt, assistant = the
-# [AI] correct letter.
+"""
+[AI] Each example is converted to a conversation: user = formatted multiple-choice prompt, assistant = the
+correct letter.
+"""
 class ARC(Task):
 
     def __init__(self, subset, split, **kwargs):
         super().__init__(**kwargs)
         assert subset in ["ARC-Easy", "ARC-Challenge"], "ARC subset must be ARC-Easy or ARC-Challenge"
         assert split in ["train", "validation", "test"], "ARC split must be train|validation|test"
-        # [AI] Fixed-seed shuffle: the order is deterministic, so slices (start/stop) and --max-problems pick the
-        # [AI] same examples each time and are not biased by the original file order.
+        """
+        [AI] Fixed-seed shuffle: the order is deterministic, so slices (start/stop) and --max-problems pick the
+        same examples each time and are not biased by the original file order.
+        """
         self.ds = load_hub_dataset("allenai/ai2_arc", subset, split=split).shuffle(seed=42)
 
     @property
@@ -34,8 +40,10 @@ class ARC(Task):
         question = row["question"] # the question text
         choices = row["choices"]["text"] # the text of each choice
         answer_string = row["answerKey"] # e.g. "A", "B", "C", "D"
-        # [AI] The labels come from the data itself (usually "A".."D", but some ARC rows use other labels such as
-        # [AI] "1".."4"), so the number of choices can vary between questions.
+        """
+        [AI] The labels come from the data itself (usually "A".."D", but some ARC rows use other labels such as
+        "1".."4"), so the number of choices can vary between questions.
+        """
         letters = row["choices"]["label"] # e.g. ["A", "B", "C", "D"]
         assert answer_string in letters, f"ARC answer {answer_string} must be one of {letters}" # sanity check
         # create and return the Conversation object
@@ -44,16 +52,20 @@ class ARC(Task):
             {"role": "user", "content": user_message},
             {"role": "assistant", "content": answer_string}
         ]
-        # [AI] Conversation dict: "messages" is the chat; "letters" is an extra key used by categorical
-        # [AI] evaluation to restrict the model's prediction to the valid answer tokens.
+        """
+        [AI] Conversation dict: "messages" is the chat; "letters" is an extra key used by categorical
+        evaluation to restrict the model's prediction to the valid answer tokens.
+        """
         conversation = {
             "messages": messages,
             "letters": letters, # useful during evaluation, so we can narrow and clamp the assistant prediction to one of the letters
         }
         return conversation
 
-    # [AI] Grading is a string comparison of the predicted letter with the reference letter (the last message's
-    # [AI] content).
+    """
+    [AI] Grading is a string comparison of the predicted letter with the reference letter (the last message's
+    content).
+    """
     def evaluate(self, conversation, assistant_response):
         # the assert here is not strictly speaking needed, but currently the way we eval, we expect this to be true
         # I'm going to leave the assert here to prevent footguns, but possibly in the future can remove it.

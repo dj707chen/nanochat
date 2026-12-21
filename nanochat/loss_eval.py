@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 A number of functions that help with evaluating a base model.
 """
@@ -7,13 +7,15 @@ import torch
 import torch.distributed as dist
 
 # [AI] no_grad: evaluation needs no gradients, so autograd does not record the graph; this saves memory and time.
+"""
+[AI] CONCEPT (bits per byte): cross-entropy loss is measured per TOKEN, so models with different tokenizers /
+vocab sizes are not comparable by loss alone (bigger tokens => more info per token => higher loss).
+Dividing total loss by the total number of UTF-8 BYTES the target tokens cover, and converting nats to bits,
+gives a tokenizer-independent number: lower is better.   bpb = sum(loss_nats) / (ln 2 * sum(bytes)).
+Args: batches = iterable yielding (x, y) of shape (B, T); steps = how many batches to evaluate;
+token_bytes = (vocab_size,) tensor of byte lengths per token id (0 for special tokens).
+"""
 @torch.no_grad()
-# [AI] CONCEPT (bits per byte): cross-entropy loss is measured per TOKEN, so models with different tokenizers /
-# [AI] vocab sizes are not comparable by loss alone (bigger tokens => more info per token => higher loss).
-# [AI] Dividing total loss by the total number of UTF-8 BYTES the target tokens cover, and converting nats to bits,
-# [AI] gives a tokenizer-independent number: lower is better.   bpb = sum(loss_nats) / (ln 2 * sum(bytes)).
-# [AI] Args: batches = iterable yielding (x, y) of shape (B, T); steps = how many batches to evaluate;
-# [AI] token_bytes = (vocab_size,) tensor of byte lengths per token id (0 for special tokens).
 def evaluate_bpb(model, batches, steps, token_bytes):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
@@ -33,8 +35,10 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     each token id, or 0 if the token is to not be counted (e.g. special tokens).
     """
     # record the losses
-    # [AI] Accumulators live on the model's device so per-step summation needs no GPU->CPU transfer. Loss is in
-    # [AI] nats (natural-log units, as produced by cross entropy); fp32 sum, int64 byte count (exact).
+    """
+    [AI] Accumulators live on the model's device so per-step summation needs no GPU->CPU transfer. Loss is in
+    nats (natural-log units, as produced by cross entropy); fp32 sum, int64 byte count (exact).
+    """
     total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
@@ -44,14 +48,18 @@ def evaluate_bpb(model, batches, steps, token_bytes):
         loss2d = model(x, y, loss_reduction='none') # (B, T)
         loss2d = loss2d.view(-1) # flatten
         y = y.view(-1) # flatten
-        # [AI] Targets < 0 (e.g. ignore_index = -1) mark positions that must not count. Note: `if tensor.any()`
-        # [AI] forces a GPU->CPU sync each step; evaluation is not throughput-critical so this is acceptable.
+        """
+        [AI] Targets < 0 (e.g. ignore_index = -1) mark positions that must not count. Note: `if tensor.any()`
+        forces a GPU->CPU sync each step; evaluation is not throughput-critical so this is acceptable.
+        """
         if (y.int() < 0).any(): # mps does not currently have kernel for < 0 for int64, only int32
             # slightly more complex code path if some target tokens are ignore_index (e.g. -1)
             # any target token < 0 is to be ignored: do NOT index token_bytes with negatives
             valid = y >= 0
-            # [AI] Replace negatives with 0 purely so indexing token_bytes[...] is valid; those entries are
-            # [AI] zeroed right after.
+            """
+            [AI] Replace negatives with 0 purely so indexing token_bytes[...] is valid; those entries are
+            zeroed right after.
+            """
             y_safe = torch.where(valid, y, torch.zeros_like(y))
             # map valid targets to their byte length; ignored targets contribute 0 bytes
             num_bytes2d = torch.where(
@@ -59,20 +67,26 @@ def evaluate_bpb(model, batches, steps, token_bytes):
                 token_bytes[y_safe],
                 torch.zeros_like(y, dtype=token_bytes.dtype)
             )
-            # [AI] Multiplying by (bytes > 0) masks out tokens that contribute 0 bytes (special tokens, ignored
-            # [AI] targets), so they add to neither numerator nor denominator.
+            """
+            [AI] Multiplying by (bytes > 0) masks out tokens that contribute 0 bytes (special tokens, ignored
+            targets), so they add to neither numerator nor denominator.
+            """
             total_nats += (loss2d * (num_bytes2d > 0)).sum()
             total_bytes += num_bytes2d.sum()
         else:
-            # [AI] Common case: all targets valid. token_bytes[y] is a gather: byte length for each target token
-            # [AI] id.
+            """
+            [AI] Common case: all targets valid. token_bytes[y] is a gather: byte length for each target token
+            id.
+            """
             # fast path: no ignored targets, safe to index directly
             num_bytes2d = token_bytes[y]
             total_nats += (loss2d * (num_bytes2d > 0)).sum()
             total_bytes += num_bytes2d.sum()
-    # [AI] CONCEPT (distributed eval): each DDP rank evaluated different batches. all_reduce(SUM) adds the
-    # [AI] partial sums from every rank and gives every rank the global totals (summing nats and bytes, not
-    # [AI] per-rank ratios).
+    """
+    [AI] CONCEPT (distributed eval): each DDP rank evaluated different batches. all_reduce(SUM) adds the
+    partial sums from every rank and gives every rank the global totals (summing nats and bytes, not
+    per-rank ratios).
+    """
     # sum reduce across all ranks
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     if world_size > 1:

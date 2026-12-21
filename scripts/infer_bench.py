@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Inference benchmark: measure latency, throughput, memory and bandwidth
 utilization of a trained checkpoint, sweeping over the decode batch size.
@@ -35,18 +35,20 @@ Examples:
     python -m scripts.infer_bench -i base -g d12 | tail -1 | jq .sweep
 """
 
-# [AI] KEY IDEAS for newcomers.
-# [AI]   - Autoregressive generation has two phases. PREFILL feeds the whole prompt through the model in one
-# [AI]     pass (lots of arithmetic per byte of weights read -> compute-bound). DECODE then produces one new
-# [AI]     token per step; each step must stream all the weights (and the KV cache of past tokens) from GPU
-# [AI]     memory to do very little arithmetic -> memory-bandwidth-bound.
-# [AI]   - The KV cache stores the attention keys/values of all previous tokens so they are not recomputed each
-# [AI]     step.
-# [AI]   - Latency metrics: TTFT = time to first token (dominated by prefill); TPOT = time per output token
-# [AI]     (one decode step). Throughput = tokens generated per second summed over all rows of the batch.
-# [AI]   - Roofline thinking: MFU = achieved FLOPs/s over the GPU's peak FLOPs/s; MBU = achieved bytes/s over
-# [AI]     the GPU's peak memory bandwidth. Whichever is closer to 100% tells you which resource is the
-# [AI]     bottleneck.
+"""
+[AI] KEY IDEAS for newcomers.
+  - Autoregressive generation has two phases. PREFILL feeds the whole prompt through the model in one
+    pass (lots of arithmetic per byte of weights read -> compute-bound). DECODE then produces one new
+    token per step; each step must stream all the weights (and the KV cache of past tokens) from GPU
+    memory to do very little arithmetic -> memory-bandwidth-bound.
+  - The KV cache stores the attention keys/values of all previous tokens so they are not recomputed each
+    step.
+  - Latency metrics: TTFT = time to first token (dominated by prefill); TPOT = time per output token
+    (one decode step). Throughput = tokens generated per second summed over all rows of the batch.
+  - Roofline thinking: MFU = achieved FLOPs/s over the GPU's peak FLOPs/s; MBU = achieved bytes/s over
+    the GPU's peak memory bandwidth. Whichever is closer to 100% tells you which resource is the
+    bottleneck.
+"""
 import argparse
 import json
 import time
@@ -61,28 +63,36 @@ from nanochat.engine import Engine
 # (the architecture-side cost accounting - FLOPs, KV cache bytes - lives on the
 # GPT model itself: estimate_decode_flops, estimate_prefill_flops, kv_bytes_per_token, kv_read_bytes)
 
-# [AI] In decode, every step reads (roughly) all parameters once, so the size of the weights in bytes sets the
-# [AI] bandwidth-bound floor on step time. element_size() is bytes per element (e.g. 2 for bf16, 4 for fp32).
+"""
+[AI] In decode, every step reads (roughly) all parameters once, so the size of the weights in bytes sets the
+bandwidth-bound floor on step time. element_size() is bytes per element (e.g. 2 for bf16, 4 for fp32).
+"""
 def weight_bytes(model):
     """Bytes of parameters as stored (each decode step reads all of them)."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
-# [AI] Times a single generation with `batch_size` parallel rows (all starting from the same prompt) and returns
-# [AI] the time-to-first-token, the wall time of every subsequent decode step, and the peak GPU memory used.
-# [AI] Timing correctness: CUDA kernels are launched asynchronously, so the CPU returns before the GPU has
-# [AI] finished. We therefore call torch.cuda.synchronize() before starting a stopwatch and before reading it;
-# [AI] without it we would only measure kernel *launch* time, not execution time.
+"""
+[AI] Times a single generation with `batch_size` parallel rows (all starting from the same prompt) and returns
+the time-to-first-token, the wall time of every subsequent decode step, and the peak GPU memory used.
+Timing correctness: CUDA kernels are launched asynchronously, so the CPU returns before the GPU has
+finished. We therefore call torch.cuda.synchronize() before starting a stopwatch and before reading it;
+without it we would only measure kernel *launch* time, not execution time.
+"""
 def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
     """Run one timed generation. Returns dict of measurements."""
     device = engine.model.get_device()
-    # [AI] Clear the peak-memory counter so max_memory_allocated() below reports the peak of THIS run only (it
-    # [AI] still includes the resident weights, since those are allocated memory too).
+    """
+    [AI] Clear the peak-memory counter so max_memory_allocated() below reports the peak of THIS run only (it
+    still includes the resident weights, since those are allocated memory too).
+    """
     torch.cuda.reset_peak_memory_stats(device)
     # [AI] Drain any pending GPU work (e.g. from the previous run) so it does not leak into the timing window.
     torch.cuda.synchronize(device)
 
-    # [AI] engine.generate is a Python generator: nothing runs until next() is called. Each next() yields one
-    # [AI] token per row (a column of `batch_size` tokens), so we can time each step individually.
+    """
+    [AI] engine.generate is a Python generator: nothing runs until next() is called. Each next() yields one
+    token per row (a column of `batch_size` tokens), so we can time each step individually.
+    """
     generator = engine.generate(prompt_tokens, num_samples=batch_size,
                                 max_tokens=decode_tokens, temperature=temperature)
     # The first next() runs the batch=1 prefill, the KV cache replication to
@@ -96,27 +106,35 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
     # Every subsequent next() is one decode step for all rows.
     # [AI] Per-step wall times, kept as a list so we can report the median (robust to outliers) and the total.
     step_times = []
-    # [AI] Note: each timed step includes the model forward for the batch AND the engine's Python-side work
-    # [AI] (sampling, per-row bookkeeping, copying sampled ids to the CPU via .tolist()), because that is what a
-    # [AI] real user of Engine.generate experiences. The last next() that raises StopIteration is not recorded.
+    """
+    [AI] Note: each timed step includes the model forward for the batch AND the engine's Python-side work
+    (sampling, per-row bookkeeping, copying sampled ids to the CPU via .tolist()), because that is what a
+    real user of Engine.generate experiences. The last next() that raises StopIteration is not recorded.
+    """
     while True:
         t0 = time.perf_counter()
         try:
             next(generator)
         except StopIteration:
             break
-        # [AI] Wait for the step's GPU work to finish before stopping the clock (see bench_generate's header
-        # [AI] comment).
+        """
+        [AI] Wait for the step's GPU work to finish before stopping the clock (see bench_generate's header
+        comment).
+        """
         torch.cuda.synchronize(device)
         step_times.append(time.perf_counter() - t0)
 
-    # [AI] Highest number of bytes allocated by PyTorch on this GPU since reset_peak_memory_stats: weights + KV
-    # [AI] cache + activations. (PyTorch's caching allocator may reserve more than this from the driver.)
+    """
+    [AI] Highest number of bytes allocated by PyTorch on this GPU since reset_peak_memory_stats: weights + KV
+    cache + activations. (PyTorch's caching allocator may reserve more than this from the driver.)
+    """
     peak_vram = torch.cuda.max_memory_allocated(device)
     return dict(ttft=ttft, step_times=step_times, peak_vram=peak_vram)
 
-# [AI] Builds a prompt of an exact token length. Exact length matters: prefill cost and the KV-cache size that
-# [AI] decode reads both scale with prompt length, so runs must be comparable.
+"""
+[AI] Builds a prompt of an exact token length. Exact length matters: prefill cost and the KV-cache size that
+decode reads both scale with prompt length, so runs must be comparable.
+"""
 def build_prompt(tokenizer, num_tokens):
     """A natural-language prompt of exactly num_tokens tokens (random ids would
     do for speed, but a real prompt keeps argmax decoding from degenerating)."""
@@ -124,8 +142,10 @@ def build_prompt(tokenizer, num_tokens):
     paragraph = ("The history of science is the study of the development of science, "
                  "including both the natural and social sciences. Science is a body of "
                  "empirical, theoretical, and practical knowledge about the natural world. ")
-    # [AI] One copy of the paragraph is well over 10 tokens, so num_tokens // 10 copies comfortably exceed
-    # [AI] num_tokens (the assert below guards this); the surplus is cut off by the slice at the end.
+    """
+    [AI] One copy of the paragraph is well over 10 tokens, so num_tokens // 10 copies comfortably exceed
+    num_tokens (the assert below guards this); the surplus is cut off by the slice at the end.
+    """
     text = paragraph * (num_tokens // 10) # more than enough tokens
     # [AI] Prepend <|bos|> like a real document, then truncate to exactly num_tokens.
     tokens = tokenizer.encode(text, prepend="<|bos|>")
@@ -134,9 +154,11 @@ def build_prompt(tokenizer, num_tokens):
 
 # -----------------------------------------------------------------------------
 
-# [AI] Flow: parse args -> load model -> print a static "card" of theoretical costs -> measure prefill -> sweep
-# [AI] the decode batch size, measuring TTFT / TPOT / throughput / MBU / MFU / VRAM -> print a table and a final
-# [AI] JSON line.
+"""
+[AI] Flow: parse args -> load model -> print a static "card" of theoretical costs -> measure prefill -> sweep
+the decode batch size, measuring TTFT / TPOT / throughput / MBU / MFU / VRAM -> print a table and a final
+JSON line.
+"""
 def main():
     parser = argparse.ArgumentParser(description="Inference benchmark")
     parser.add_argument("-i", "--source", type=str, default="base", help="Checkpoint source: base|mid|sft")
@@ -148,9 +170,11 @@ def main():
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     args = parser.parse_args()
 
-    # [AI] Timing relies on torch.cuda.synchronize and CUDA memory statistics, hence the CUDA-only assertion
-    # [AI] (MPS/CPU have different APIs). Also it is a single-GPU benchmark: running multiple ranks would contend
-    # [AI] and skew timings.
+    """
+    [AI] Timing relies on torch.cuda.synchronize and CUDA memory statistics, hence the CUDA-only assertion
+    (MPS/CPU have different APIs). Also it is a single-GPU benchmark: running multiple ranks would contend
+    and skew timings.
+    """
     device_type = autodetect_device_type()
     assert device_type == "cuda", "infer_bench currently assumes a CUDA GPU (for timing and VRAM measurement)"
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
@@ -161,8 +185,10 @@ def main():
     engine = Engine(model, tokenizer)
 
     # Clamp the prompt so prompt + decode fits in the training context
-    # [AI] The model was trained with a maximum context of sequence_len tokens, so prompt + generated tokens must
-    # [AI] fit.
+    """
+    [AI] The model was trained with a maximum context of sequence_len tokens, so prompt + generated tokens must
+    fit.
+    """
     max_prompt = config.sequence_len - args.decode_tokens
     prompt_len = min(args.prompt_tokens, max_prompt)
     if prompt_len < args.prompt_tokens:
@@ -172,31 +198,43 @@ def main():
     # ------------------------------------------------------------------------
     # Static card: inference cost implied by the architecture, before measuring
     device_name = torch.cuda.get_device_name(device)
-    # [AI] Peak memory bandwidth (bytes/s) and peak FLOPs/s are looked up by GPU name from a table; for unknown
-    # [AI] GPUs they are float('inf'), which is why they are turned into None in the JSON payload later.
+    """
+    [AI] Peak memory bandwidth (bytes/s) and peak FLOPs/s are looked up by GPU name from a table; for unknown
+    GPUs they are float('inf'), which is why they are turned into None in the JSON payload later.
+    """
     peak_bw = get_peak_bandwidth(device_name)
     peak_flops = get_peak_flops(device_name)
     total_vram = torch.cuda.get_device_properties(device).total_memory
-    # [AI] Static, analytical costs (nothing measured yet): weight bytes, parameter count, KV-cache bytes stored
-    # [AI] per token (per row), and KV bytes actually read per decode step at a representative mid-generation
-    # [AI] context length.
+    """
+    [AI] Static, analytical costs (nothing measured yet): weight bytes, parameter count, KV-cache bytes stored
+    per token (per row), and KV bytes actually read per decode step at a representative mid-generation
+    context length.
+    """
     w_bytes = weight_bytes(model)
     num_params = sum(p.numel() for p in model.parameters())
     kv_store = model.kv_bytes_per_token()
-    # [AI] Context grows during decode from prompt_len to prompt_len + decode_tokens; use the midpoint as
-    # [AI] representative.
+    """
+    [AI] Context grows during decode from prompt_len to prompt_len + decode_tokens; use the midpoint as
+    representative.
+    """
     context_mid = prompt_len + args.decode_tokens // 2 # representative decode context
-    # [AI] Sliding-window attention layers only read the last `window` tokens of the cache, so this can be
-    # [AI] smaller than kv_store * context_mid (see GPT.kv_read_bytes).
+    """
+    [AI] Sliding-window attention layers only read the last `window` tokens of the cache, so this can be
+    smaller than kv_store * context_mid (see GPT.kv_read_bytes).
+    """
     kv_read = model.kv_read_bytes(context_mid)
     # tokens/sec ceiling at batch 1: every step must at least re-read weights + KV
-    # [AI] Roofline bound for batch 1: a step cannot be faster than (bytes that must be moved) / (bandwidth), so
-    # [AI] tokens/s <= peak_bw / (weights + KV read). Real runs land below this because of launch overhead,
-    # [AI] Python, etc.
+    """
+    [AI] Roofline bound for batch 1: a step cannot be faster than (bytes that must be moved) / (bandwidth), so
+    tokens/s <= peak_bw / (weights + KV read). Real runs land below this because of launch overhead,
+    Python, etc.
+    """
     ceiling_bs1 = peak_bw / (w_bytes + kv_read)
     # how many rows of full-context KV fit next to the weights
-    # [AI] Rough capacity estimate: VRAM left after the weights, divided by the KV cache of one full-context row.
-    # [AI] It ignores activations and allocator overhead, so it is an upper bound.
+    """
+    [AI] Rough capacity estimate: VRAM left after the weights, divided by the KV cache of one full-context row.
+    It ignores activations and allocator overhead, so it is an upper bound.
+    """
     max_rows = int((total_vram - w_bytes) / (kv_store * config.sequence_len))
 
     print("=" * 100)
@@ -204,8 +242,10 @@ def main():
           f"depth {config.n_layer}, dim {config.n_embd}, heads {config.n_head}, kv heads {config.n_kv_head} (GQA)")
     print(f"GPU: {device_name} | peak bandwidth {peak_bw/1e12:.2f} TB/s | peak compute {peak_flops/1e12:.0f} TFLOPS | VRAM {total_vram/2**30:.0f} GiB")
     print("-" * 100)
-    # [AI] Count parameters per dtype (a model can mix e.g. bf16 and fp32 tensors); this explains the weight
-    # [AI] size.
+    """
+    [AI] Count parameters per dtype (a model can mix e.g. bf16 and fp32 tensors); this explains the weight
+    size.
+    """
     dtype_counts = {}
     for p in model.parameters():
         dtype_name = str(p.dtype).replace("torch.", "")
@@ -219,8 +259,10 @@ def main():
     print("=" * 100)
 
     # Everything printed above also goes into the final JSON line for scripts
-    # [AI] Collect everything in one dict; json.dumps(payload) on the last line makes the output
-    # [AI] machine-readable.
+    """
+    [AI] Collect everything in one dict; json.dumps(payload) on the last line makes the output
+    machine-readable.
+    """
     payload = {
         "source": args.source,
         "step": meta["step"],
@@ -248,17 +290,23 @@ def main():
     # ------------------------------------------------------------------------
     # Prefill measurement: batch 1, a single decode step, so TTFT ~= prefill time.
     # Prefill is compute-bound, so MFU (not MBU) is its distance from the roofline.
-    # [AI] Warmup: the first call pays one-time costs (CUDA context / kernel loading, cuBLAS heuristics,
-    # [AI] allocator growth, lazy initializations) that would pollute the measurement. Its result is discarded;
-    # [AI] we then time a second run.
+    """
+    [AI] Warmup: the first call pays one-time costs (CUDA context / kernel loading, cuBLAS heuristics,
+    allocator growth, lazy initializations) that would pollute the measurement. Its result is discarded;
+    we then time a second run.
+    """
     bench_generate(engine, prompt_tokens, 1, 2, args.temperature) # warmup
-    # [AI] Batch 1 with only 2 new tokens: the first next() (= TTFT) is dominated by processing the full prompt,
-    # [AI] so TTFT is a good estimate of the prefill time.
+    """
+    [AI] Batch 1 with only 2 new tokens: the first next() (= TTFT) is dominated by processing the full prompt,
+    so TTFT is a good estimate of the prefill time.
+    """
     prefill_result = bench_generate(engine, prompt_tokens, 1, 2, args.temperature)
     prefill_time = prefill_result["ttft"]
-    # [AI] MFU = (FLOPs the prefill must do) / time / (GPU peak FLOPs/s), as a percentage. The FLOP count is
-    # [AI] analytical (GPT.estimate_prefill_flops), not a hardware counter. Prefill is compute-bound, so MFU is
-    # [AI] the relevant gauge.
+    """
+    [AI] MFU = (FLOPs the prefill must do) / time / (GPU peak FLOPs/s), as a percentage. The FLOP count is
+    analytical (GPT.estimate_prefill_flops), not a hardware counter. Prefill is compute-bound, so MFU is
+    the relevant gauge.
+    """
     prefill_mfu = 100 * model.estimate_prefill_flops(prompt_len) / prefill_time / peak_flops
     # [AI] Prompt tokens processed per second during prefill.
     prefill_tok_per_sec = prompt_len / prefill_time
@@ -273,16 +321,20 @@ def main():
     # Measured sweep over batch sizes. Decode reads all weights + KV every step:
     # MBU is the distance from the bandwidth roofline (binds at small batch),
     # MFU the distance from the compute roofline (binds at large batch).
-    # [AI] Sweep over decode batch sizes. At small batch, decode is bandwidth-bound: the weights are read once
-    # [AI] per step no matter how many rows there are, so extra rows are nearly free and throughput rises almost
-    # [AI] linearly. At large batch the arithmetic (and per-row KV reads) start to dominate and the curve
-    # [AI] flattens; TTFT and TPOT grow.
+    """
+    [AI] Sweep over decode batch sizes. At small batch, decode is bandwidth-bound: the weights are read once
+    per step no matter how many rows there are, so extra rows are nearly free and throughput rises almost
+    linearly. At large batch the arithmetic (and per-row KV reads) start to dominate and the curve
+    flattens; TTFT and TPOT grow.
+    """
     batch_sizes = [int(b) for b in args.batch_sizes.split(",")]
     header = f"{'batch':>6} {'TTFT ms':>9} {'TPOT ms':>9} {'tok/s':>10} {'MBU %':>7} {'MFU %':>7} {'VRAM GiB':>9} {'steps':>6}"
     print(header)
     print("-" * len(header))
-    # [AI] For each batch size: one short warmup run (new tensor shapes can trigger new kernel
-    # [AI] selections/allocations), then one timed run.
+    """
+    [AI] For each batch size: one short warmup run (new tensor shapes can trigger new kernel
+    selections/allocations), then one timed run.
+    """
     for batch_size in batch_sizes:
         # warmup (cublas autotune, allocator warm, attention kernels)
         bench_generate(engine, prompt_tokens, batch_size, 8, args.temperature)
@@ -293,25 +345,33 @@ def main():
         if num_steps == 0:
             print(f"{batch_size:>6}  all rows terminated during warmup?! skipping")
             continue
-        # [AI] TPOT (time per output token = one decode step for all rows): the median is used instead of the
-        # [AI] mean so a few slow steps (GC pauses, allocator events) do not distort it.
+        """
+        [AI] TPOT (time per output token = one decode step for all rows): the median is used instead of the
+        mean so a few slow steps (GC pauses, allocator events) do not distort it.
+        """
         tpot = sorted(step_times)[num_steps // 2] # median decode step time
-        # [AI] Aggregate decode throughput: total tokens produced (rows * steps) over the total time of those
-        # [AI] steps. This excludes prefill/TTFT, so it measures the steady-state decode rate.
+        """
+        [AI] Aggregate decode throughput: total tokens produced (rows * steps) over the total time of those
+        steps. This excludes prefill/TTFT, so it measures the steady-state decode rate.
+        """
         tok_per_sec = batch_size * num_steps / sum(step_times)
         # MBU: bytes each decode step must move, over what the GPU can move
         # [AI] Per step we must read the weights once (shared by all rows) plus every row's KV cache.
         bytes_per_step = w_bytes + batch_size * kv_read
-        # [AI] Model bandwidth utilization (%): achieved bytes/s / peak bytes/s. An approximation: it counts only
-        # [AI] weights and KV reads and ignores activation traffic.
+        """
+        [AI] Model bandwidth utilization (%): achieved bytes/s / peak bytes/s. An approximation: it counts only
+        weights and KV reads and ignores activation traffic.
+        """
         mbu = 100 * (bytes_per_step / tpot) / peak_bw
         # MFU: FLOPs each decode step must do, over what the GPU can do
         # [AI] FLOPs scale with the number of rows (each row decodes one token per step).
         flops_per_step = batch_size * model.estimate_decode_flops(context_mid)
         mfu = 100 * (flops_per_step / tpot) / peak_flops
         vram_gib = result["peak_vram"] / 2**30
-        # [AI] We expect decode_tokens - 1 timed steps (the first token is counted in TTFT); fewer means all rows
-        # [AI] hit an end-of-sequence token early.
+        """
+        [AI] We expect decode_tokens - 1 timed steps (the first token is counted in TTFT); fewer means all rows
+        hit an end-of-sequence token early.
+        """
         note = "" if num_steps == args.decode_tokens - 1 else f" (early stop @ {num_steps})"
         print(f"{batch_size:>6} {result['ttft']*1e3:>9.1f} {tpot*1e3:>9.2f} {tok_per_sec:>10,.0f} "
               f"{mbu:>7.1f} {mfu:>7.2f} {vram_gib:>9.2f} {num_steps:>6}{note}")
@@ -330,8 +390,10 @@ def main():
 
     # The last line of stdout is the machine-readable version of the whole run
     print("-" * len(header))
-    # [AI] json.dumps with no indent -> a single line, so `tail -1` / splitlines()[-1] gives exactly this
-    # [AI] document.
+    """
+    [AI] json.dumps with no indent -> a single line, so `tail -1` / splitlines()[-1] gives exactly this
+    document.
+    """
     print(json.dumps(payload))
 
     compute_cleanup()

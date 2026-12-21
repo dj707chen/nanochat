@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken.
 """
@@ -7,11 +7,13 @@ import os
 import copy
 from functools import lru_cache
 
-# [AI] CONCEPT (special tokens): extra vocabulary entries that never come from BPE merges. They are matched by exact
-# [AI] string and mapped to reserved ids appended AFTER the regular BPE vocabulary (see train_from_iterator). The
-# [AI] model treats them like any other token id, but we use them as structural markers: document boundaries and
-# [AI] the turn/tool boundaries of a chat. Ordinary text never produces them because we encode user text with
-# [AI] encode_ordinary (which does not parse special-token strings).
+"""
+[AI] CONCEPT (special tokens): extra vocabulary entries that never come from BPE merges. They are matched by exact
+string and mapped to reserved ids appended AFTER the regular BPE vocabulary (see train_from_iterator). The
+model treats them like any other token id, but we use them as structural markers: document boundaries and
+the turn/tool boundaries of a chat. Ordinary text never produces them because we encode user text with
+encode_ordinary (which does not parse special-token strings).
+"""
 SPECIAL_TOKENS = [
     # every document begins with the Beginning of Sequence (BOS) token that delimits documents
     "<|bos|>",
@@ -52,12 +54,14 @@ import pickle
 import rustbpe
 import tiktoken
 
-# [AI] CONCEPT (BPE, byte-pair encoding): a tokenizer turns text into integer ids the model can consume. BPE starts
-# [AI] from the 256 possible bytes and repeatedly merges the most frequent adjacent pair of tokens into a new token,
-# [AI] until the vocabulary reaches the desired size. Frequent words/fragments become single tokens (short
-# [AI] sequences), while any text (any language, emoji, ...) can still be encoded because the byte fallback exists.
-# [AI] Two libraries split the work: `rustbpe` is a fast TRAINER (learns the merges from a text corpus), and
-# [AI] `tiktoken` is a fast ENCODER/DECODER for inference, built from the learned merges. Neither alone does both.
+"""
+[AI] CONCEPT (BPE, byte-pair encoding): a tokenizer turns text into integer ids the model can consume. BPE starts
+from the 256 possible bytes and repeatedly merges the most frequent adjacent pair of tokens into a new token,
+until the vocabulary reaches the desired size. Frequent words/fragments become single tokens (short
+sequences), while any text (any language, emoji, ...) can still be encoded because the byte fallback exists.
+Two libraries split the work: `rustbpe` is a fast TRAINER (learns the merges from a text corpus), and
+`tiktoken` is a fast ENCODER/DECODER for inference, built from the learned merges. Neither alone does both.
+"""
 class RustBPETokenizer:
     """Light wrapper around tiktoken (for efficient inference) but train with rustbpe"""
 
@@ -71,8 +75,10 @@ class RustBPETokenizer:
         # 1) train using rustbpe
         tokenizer = rustbpe.Tokenizer()
         # the special tokens are inserted later in __init__, we don't train them here
-        # [AI] (they take up the LAST len(SPECIAL_TOKENS) ids of the requested total vocab_size,
-        # [AI] so BPE gets the rest)
+        """
+        [AI] (they take up the LAST len(SPECIAL_TOKENS) ids of the requested total vocab_size,
+        so BPE gets the rest)
+        """
         vocab_size_no_special = vocab_size - len(SPECIAL_TOKENS)
         # [AI] 256 = the base byte alphabet; fewer slots than that couldn't even represent every byte
         assert vocab_size_no_special >= 256, f"vocab_size_no_special must be at least 256, got {vocab_size_no_special}"
@@ -80,8 +86,10 @@ class RustBPETokenizer:
         # 2) construct the associated tiktoken encoding for inference
         pattern = tokenizer.get_pattern()
         mergeable_ranks_list = tokenizer.get_mergeable_ranks()
-        # [AI] token bytes -> rank. The rank is both the token id and the merge priority: during encoding,
-        # [AI] tiktoken repeatedly applies the lowest-rank (= earliest-learned) merge available.
+        """
+        [AI] token bytes -> rank. The rank is both the token id and the merge priority: during encoding,
+        tiktoken repeatedly applies the lowest-rank (= earliest-learned) merge available.
+        """
         mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
         # [AI] special tokens get ids immediately after the last BPE id, so they never collide with learned tokens
         tokens_offset = len(mergeable_ranks)
@@ -94,8 +102,10 @@ class RustBPETokenizer:
         )
         return cls(enc, "<|bos|>")
 
-    # [AI] Reload a tokenizer previously written by save(): the tiktoken Encoding object is simply unpickled.
-    # [AI] (Only unpickle files you trust: pickle can execute arbitrary code on load.)
+    """
+    [AI] Reload a tokenizer previously written by save(): the tiktoken Encoding object is simply unpickled.
+    (Only unpickle files you trust: pickle can execute arbitrary code on load.)
+    """
     @classmethod
     def from_directory(cls, tokenizer_dir):
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
@@ -103,8 +113,10 @@ class RustBPETokenizer:
             enc = pickle.load(f)
         return cls(enc, "<|bos|>")
 
-    # [AI] Alternative constructor: use one of OpenAI's published vocabularies (e.g. "gpt2", "cl100k_base") instead
-    # [AI] of our own trained one; handy for comparisons/baselines.
+    """
+    [AI] Alternative constructor: use one of OpenAI's published vocabularies (e.g. "gpt2", "cl100k_base") instead
+    of our own trained one; handy for comparisons/baselines.
+    """
     @classmethod
     def from_pretrained(cls, tiktoken_name):
         # https://github.com/openai/tiktoken/blob/eedc8563/tiktoken_ext/openai_public.py
@@ -116,8 +128,10 @@ class RustBPETokenizer:
         return cls(enc, "<|endoftext|>")
 
     def get_vocab_size(self):
-        # [AI] total number of ids = BPE tokens + special tokens (the model's embedding table / output layer size
-        # [AI] is derived from this)
+        """
+        [AI] total number of ids = BPE tokens + special tokens (the model's embedding table / output layer size
+        is derived from this)
+        """
         return self.enc.n_vocab
 
     def get_special_tokens(self):
@@ -126,9 +140,11 @@ class RustBPETokenizer:
     def id_to_token(self, id):
         return self.enc.decode([id])
 
-    # [AI] Look up the id of one special token string such as "<|python_start|>". lru_cache memoizes results so
-    # [AI] repeated lookups (e.g. in the generation loop or per-conversation rendering) are a dict hit.
-    # [AI] (Caveat: caching a method keys on `self` too, which also keeps the instance alive.)
+    """
+    [AI] Look up the id of one special token string such as "<|python_start|>". lru_cache memoizes results so
+    repeated lookups (e.g. in the generation loop or per-conversation rendering) are a dict hit.
+    (Caveat: caching a method keys on `self` too, which also keeps the instance alive.)
+    """
     @lru_cache(maxsize=32)
     def encode_special(self, text):
         return self.enc.encode_single_token(text)
@@ -136,9 +152,11 @@ class RustBPETokenizer:
     def get_bos_token_id(self):
         return self.bos_token_id
 
-    # [AI] Text -> token ids. `text` is one string (returns list[int]) or a list of strings (returns list[list[int]],
-    # [AI] encoded in parallel with `num_threads` threads in tiktoken, which is much faster for big datasets).
-    # [AI] `prepend` / `append` take a special-token string or an int id (e.g. BOS at the start of every document).
+    """
+    [AI] Text -> token ids. `text` is one string (returns list[int]) or a list of strings (returns list[list[int]],
+    encoded in parallel with `num_threads` threads in tiktoken, which is much faster for big datasets).
+    `prepend` / `append` take a special-token string or an int id (e.g. BOS at the start of every document).
+    """
     def encode(self, text, prepend=None, append=None, num_threads=8):
         # text can be either a string or a list of strings
 
@@ -149,8 +167,10 @@ class RustBPETokenizer:
             append_id = append if isinstance(append, int) else self.encode_special(append)
 
         if isinstance(text, str):
-            # [AI] encode_ordinary: pure BPE, special-token strings inside `text` are treated as normal text
-            # [AI] (so users can't inject e.g. "<|assistant_end|>" through their message content)
+            """
+            [AI] encode_ordinary: pure BPE, special-token strings inside `text` are treated as normal text
+            (so users can't inject e.g. "<|assistant_end|>" through their message content)
+            """
             ids = self.enc.encode_ordinary(text)
             if prepend is not None:
                 ids.insert(0, prepend_id) # TODO: slightly inefficient here? :( hmm
@@ -174,8 +194,10 @@ class RustBPETokenizer:
         return self.encode(*args, **kwargs)
 
     def decode(self, ids):
-        # [AI] ids -> text. Token boundaries can split a multi-byte UTF-8 character, so decoding a partial stream
-        # [AI] may produce replacement characters until the full character's bytes are available.
+        """
+        [AI] ids -> text. Token boundaries can split a multi-byte UTF-8 character, so decoding a partial stream
+        may produce replacement characters until the full character's bytes are available.
+        """
         return self.enc.decode(ids)
 
     # [AI] Raw bytes of one token (no UTF-8 decoding); useful e.g. for computing each token's byte length.
@@ -190,14 +212,16 @@ class RustBPETokenizer:
             pickle.dump(self.enc, f)
         print(f"Saved tokenizer encoding to {pickle_path}")
 
-    # [AI] CONCEPT (chat format + loss mask): a language model only sees a flat token stream, so a multi-turn chat is
-    # [AI] "rendered" into one sequence using the special tokens as delimiters, roughly:
-    # [AI]   <|bos|> <|user_start|> user text <|user_end|> <|assistant_start|> assistant text <|assistant_end|> ...
-    # [AI] (with <|python_start|>..<|python_end|> / <|output_start|>..<|output_end|> inside assistant turns for tool use).
-    # [AI] Alongside the ids we return a parallel `mask`: 1 = "train the model to predict this token", 0 = ignore it
-    # [AI] in the loss. In supervised finetuning we only want the model to learn to produce the ASSISTANT's tokens;
-    # [AI] user text, system text, and tool outputs (which come from Python at inference time, not the model) get 0.
-    # [AI] The model still reads the 0-masked tokens as context; they just don't contribute to the loss.
+    """
+    [AI] CONCEPT (chat format + loss mask): a language model only sees a flat token stream, so a multi-turn chat is
+    "rendered" into one sequence using the special tokens as delimiters, roughly:
+      <|bos|> <|user_start|> user text <|user_end|> <|assistant_start|> assistant text <|assistant_end|> ...
+    (with <|python_start|>..<|python_end|> / <|output_start|>..<|output_end|> inside assistant turns for tool use).
+    Alongside the ids we return a parallel `mask`: 1 = "train the model to predict this token", 0 = ignore it
+    in the loss. In supervised finetuning we only want the model to learn to produce the ASSISTANT's tokens;
+    user text, system text, and tool outputs (which come from Python at inference time, not the model) get 0.
+    The model still reads the 0-masked tokens as context; they just don't contribute to the loss.
+    """
     def render_conversation(self, conversation, max_tokens=2048):
         """
         Tokenize a single Chat conversation (which we call a "doc" or "document" here).
@@ -254,9 +278,11 @@ class RustBPETokenizer:
                 add_tokens(value_ids, 0)
                 add_tokens(user_end, 0)
             elif message["role"] == "assistant":
-                # [AI] <|assistant_start|> has mask 0: at inference time WE insert it to prompt the model, so the
-                # [AI] model never needs to predict it. Everything after it up to and including <|assistant_end|>
-                # [AI] is supervised, so the model learns both what to say and when to stop.
+                """
+                [AI] <|assistant_start|> has mask 0: at inference time WE insert it to prompt the model, so the
+                model never needs to predict it. Everything after it up to and including <|assistant_end|>
+                is supervised, so the model learns both what to say and when to stop.
+                """
                 add_tokens(assistant_start, 0)
                 if isinstance(content, str):
                     # simple string => simply add the tokens
@@ -323,8 +349,10 @@ class RustBPETokenizer:
         ids, mask = self.render_conversation(conversation)
 
         # Finally, to prime the Assistant for a completion, append the Assistant start token
-        # [AI] The model then continues from here, i.e. it writes the assistant's reply (this mirrors what the
-        # [AI] Engine sees at inference time: a prompt ending in <|assistant_start|>).
+        """
+        [AI] The model then continues from here, i.e. it writes the assistant's reply (this mirrors what the
+        Engine sees at inference time: a prompt ending in <|assistant_start|>).
+        """
         assistant_start = self.encode_special("<|assistant_start|>")
         ids.append(assistant_start)
         return ids
@@ -332,17 +360,21 @@ class RustBPETokenizer:
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
 
-# [AI] Load the tokenizer that tok_train.py saved under <base_dir>/tokenizer (imports are done lazily inside the
-# [AI] function, so importing this module stays light).
+"""
+[AI] Load the tokenizer that tok_train.py saved under <base_dir>/tokenizer (imports are done lazily inside the
+function, so importing this module stays light).
+"""
 def get_tokenizer():
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
     return RustBPETokenizer.from_directory(tokenizer_dir)
 
-# [AI] Load a 1D tensor giving the number of UTF-8 bytes each token id represents (written by tok_train.py). It is
-# [AI] used to compute a tokenizer-independent metric, bits-per-byte, so models with different vocabularies can be
-# [AI] compared fairly (loss per token isn't comparable across tokenizers, loss per byte is).
+"""
+[AI] Load a 1D tensor giving the number of UTF-8 bytes each token id represents (written by tok_train.py). It is
+used to compute a tokenizer-independent metric, bits-per-byte, so models with different vocabularies can be
+compared fairly (loss per token isn't comparable across tokenizers, loss per byte is).
+"""
 def get_token_bytes(device="cpu"):
     import torch
     from nanochat.common import get_base_dir

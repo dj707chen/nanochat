@@ -1,13 +1,15 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 SmolTalk by HuggingFace. Good "general" conversational dataset.
 https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk
 We use the "smol" version, which is more appropriate for smaller models.
 """
 
-# [AI] SmolTalk is a general-purpose chat dataset (multi-turn user/assistant dialogues) used for SFT, to teach
-# [AI] the model how to behave as a conversational assistant. It has no correct answer to grade, so this Task
-# [AI] only implements data access (no evaluate / eval_type): it is meant for training, not for scoring.
+"""
+[AI] SmolTalk is a general-purpose chat dataset (multi-turn user/assistant dialogues) used for SFT, to teach
+the model how to behave as a conversational assistant. It has no correct answer to grade, so this Task
+only implements data access (no evaluate / eval_type): it is meant for training, not for scoring.
+"""
 from tasks.common import Task, load_hub_dataset
 
 class SmolTalk(Task):
@@ -25,15 +27,19 @@ class SmolTalk(Task):
         return self.length
 
     def get_example(self, index):
-        # [AI] Each row already has the conversation format we need: row["messages"] = list of {"role",
-        # [AI] "content"} dicts.
+        """
+        [AI] Each row already has the conversation format we need: row["messages"] = list of {"role",
+        "content"} dicts.
+        """
         row = self.ds[index]
         messages = row["messages"]
         # ---------------------------------------------------------------------
-        # [AI] Validate the structure: optional leading "system" message, then strictly alternating
-        # [AI] user/assistant turns (starting with user), each with plain-string content. (When rendered, the
-        # [AI] tokenizer folds a system message into the first user message.) This catches malformed rows early,
-        # [AI] because the tokenizer's chat rendering assumes this alternation.
+        """
+        [AI] Validate the structure: optional leading "system" message, then strictly alternating
+        user/assistant turns (starting with user), each with plain-string content. (When rendered, the
+        tokenizer folds a system message into the first user message.) This catches malformed rows early,
+        because the tokenizer's chat rendering assumes this alternation.
+        """
         # sanity checking asserts here
         # TODO: we could remove these asserts later, for now just don't want any footguns
         # there is an optional system message at the beginning

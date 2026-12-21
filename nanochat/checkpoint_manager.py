@@ -1,4 +1,4 @@
-# NOTE: comments tagged "[AI]" were added later to explain the code; untagged comments are the original ones.
+# NOTE: comments and """ blocks tagged "[AI]" were added later to explain the code; untagged ones are the original.
 """
 Utilities for saving and loading model/optim/state checkpoints.
 """
@@ -21,19 +21,25 @@ def log0(message):
     if int(os.environ.get('RANK', 0)) == 0:
         logger.info(message)
 
-# [AI] BACKWARD COMPATIBILITY: the model architecture gained new config fields over time. Checkpoints saved before
-# [AI] that lack them, so we fill in the value that reproduces the old behavior (mutates the dict in place).
+"""
+[AI] BACKWARD COMPATIBILITY: the model architecture gained new config fields over time. Checkpoints saved before
+that lack them, so we fill in the value that reproduces the old behavior (mutates the dict in place).
+"""
 def _patch_missing_config_keys(model_config_kwargs):
     """Add default values for new config keys missing in old checkpoints."""
     # Old models were trained with full context (no sliding window)
     if "window_pattern" not in model_config_kwargs:
-        # [AI] 'L' = every layer uses long (full-context) attention, i.e. no sliding-window attention, as in old
-        # [AI] models.
+        """
+        [AI] 'L' = every layer uses long (full-context) attention, i.e. no sliding-window attention, as in old
+        models.
+        """
         model_config_kwargs["window_pattern"] = "L"
         log0(f"Patching missing window_pattern in model config to 'L'")
 
-# [AI] Same idea for weights: newer GPT versions have extra per-layer scalar parameters. If an old checkpoint lacks
-# [AI] them, insert neutral values so load_state_dict(strict=True) succeeds and the function computed is unchanged.
+"""
+[AI] Same idea for weights: newer GPT versions have extra per-layer scalar parameters. If an old checkpoint lacks
+them, insert neutral values so load_state_dict(strict=True) succeeds and the function computed is unchanged.
+"""
 def _patch_missing_keys(model_data, model_config):
     """Add default values for new parameters that may be missing in old checkpoints."""
     n_layer = model_config.n_layer
@@ -44,16 +50,20 @@ def _patch_missing_keys(model_data, model_config):
         log0(f"Patching missing resid_lambdas in model data to 1.0")
     # x0_lambdas defaults to 0.0 (disabled)
     if "x0_lambdas" not in model_data:
-        # [AI] Per-layer scalars controlling mixing of the initial embedding back in; 0.0 = disabled (old
-        # [AI] behavior).
+        """
+        [AI] Per-layer scalars controlling mixing of the initial embedding back in; 0.0 = disabled (old
+        behavior).
+        """
         model_data["x0_lambdas"] = torch.zeros(n_layer)
         log0(f"Patching missing x0_lambdas in model data to 0.0")
 
-# [AI] CONCEPT (checkpointing): periodically persist training state so a run can be resumed or evaluated later.
-# [AI] Three artifacts per step: model weights (model_<step>.pt), a JSON metadata file (model config, step,
-# [AI] training hyperparameters, data position, ...) and optimizer state (optim_<step>_rank<r>.pt).
-# [AI] Zero-padded step numbers keep files sorted. Under DDP every rank holds identical model weights, so only
-# [AI] rank 0 writes the model + metadata; the optimizer state is different per rank (see below) so all write.
+"""
+[AI] CONCEPT (checkpointing): periodically persist training state so a run can be resumed or evaluated later.
+Three artifacts per step: model weights (model_<step>.pt), a JSON metadata file (model config, step,
+training hyperparameters, data position, ...) and optimizer state (optim_<step>_rank<r>.pt).
+Zero-padded step numbers keep files sorted. Under DDP every rank holds identical model weights, so only
+rank 0 writes the model + metadata; the optimizer state is different per rank (see below) so all write.
+"""
 def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
     if rank == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
@@ -67,10 +77,12 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta_data, f, indent=2)
         logger.info(f"Saved metadata to: {meta_path}")
-    # [AI] CONCEPT (optimizer state): optimizers like Adam keep extra per-parameter tensors (momentum, variance).
-    # [AI] They can be as large as the model itself. With a distributed/sharded optimizer each rank owns only a
-    # [AI] slice, so each rank must write its own file; loading must use the same rank (and world size) to find
-    # [AI] the right slice.
+    """
+    [AI] CONCEPT (optimizer state): optimizers like Adam keep extra per-parameter tensors (momentum, variance).
+    They can be as large as the model itself. With a distributed/sharded optimizer each rank owns only a
+    slice, so each rank must write its own file; loading must use the same rank (and world size) to find
+    the right slice.
+    """
     # Note that optimizer state is sharded across ranks, so each rank must save its own.
     if optimizer_data is not None:
         os.makedirs(checkpoint_dir, exist_ok=True)
@@ -78,9 +90,11 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         torch.save(optimizer_data, optimizer_path)
         logger.info(f"Saved optimizer state to: {optimizer_path}")
 
-# [AI] INTENT: inverse of save_checkpoint. map_location=device loads tensors directly onto the target device
-# [AI] (e.g. CPU on a laptop, even if saved from GPUs). Optimizer state is optional: it is only needed to resume
-# [AI] training, not for inference/eval, and is loaded only for this rank's shard.
+"""
+[AI] INTENT: inverse of save_checkpoint. map_location=device loads tensors directly onto the target device
+(e.g. CPU on a laptop, even if saved from GPUs). Optimizer state is optional: it is only needed to resume
+training, not for inference/eval, and is loaded only for this rank's shard.
+"""
 def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     # Load the model state
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
@@ -97,8 +111,10 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     return model_data, optimizer_data, meta_data
 
 
-# [AI] INTENT: reconstruct a ready-to-use GPT from a checkpoint directory + step. Handles dtype conversion,
-# [AI] torch.compile key prefixes, old-checkpoint patching, memory-efficient initialization and tokenizer loading.
+"""
+[AI] INTENT: reconstruct a ready-to-use GPT from a checkpoint directory + step. Handles dtype conversion,
+torch.compile key prefixes, old-checkpoint patching, memory-efficient initialization and tokenizer loading.
+"""
 def build_model(checkpoint_dir, step, device, phase):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
@@ -117,27 +133,33 @@ def build_model(checkpoint_dir, step, device, phase):
             for k, v in model_data.items()
         }
     # Hack: fix torch compile issue, which prepends all keys with _orig_mod.
-    # [AI] torch.compile wraps the model in an OptimizedModule whose parameters get saved with an '_orig_mod.'
-    # [AI] prefix; strip it so the keys match the plain, un-compiled GPT module.
+    """
+    [AI] torch.compile wraps the model in an OptimizedModule whose parameters get saved with an '_orig_mod.'
+    prefix; strip it so the keys match the plain, un-compiled GPT module.
+    """
     model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
     model_config_kwargs = meta_data["model_config"]
     _patch_missing_config_keys(model_config_kwargs)
     log0(f"Building model with config: {model_config_kwargs}")
     model_config = GPTConfig(**model_config_kwargs)
     _patch_missing_keys(model_data, model_config)
-    # [AI] PERFORMANCE/MEMORY: the 'meta' device creates tensors with shapes and dtypes but NO storage, so
-    # [AI] building the model here is instant and uses ~0 memory. We then allocate real (uninitialized) memory
-    # [AI] directly on the target device with to_empty, avoiding first materializing a full random-initialized
-    # [AI] copy elsewhere.
+    """
+    [AI] PERFORMANCE/MEMORY: the 'meta' device creates tensors with shapes and dtypes but NO storage, so
+    building the model here is instant and uses ~0 memory. We then allocate real (uninitialized) memory
+    directly on the target device with to_empty, avoiding first materializing a full random-initialized
+    copy elsewhere.
+    """
     with torch.device("meta"):
         model = GPT(model_config)
     # Load the model state
     # [AI] Allocate uninitialized storage for every parameter/buffer on `device`.
     model.to_empty(device=device)
     model.init_weights() # note: this is dumb, but we need to init the rotary embeddings. TODO: fix model re-init
-    # [AI] strict=True: checkpoint keys must match the model exactly (catches architecture mismatches).
-    # [AI] assign=True: adopt the loaded tensors as the module's parameters instead of copying them into the
-    # [AI] existing storage, which avoids an extra copy / temporary doubling of memory.
+    """
+    [AI] strict=True: checkpoint keys must match the model exactly (catches architecture mismatches).
+    assign=True: adopt the loaded tensors as the module's parameters instead of copying them into the
+    existing storage, which avoids an extra copy / temporary doubling of memory.
+    """
     model.load_state_dict(model_data, strict=True, assign=True)
     # Put the model in the right training phase / mode
     # [AI] eval() vs train() sets the module's training flag (affects layers whose behavior differs, e.g. dropout).
@@ -153,8 +175,10 @@ def build_model(checkpoint_dir, step, device, phase):
     return model, tokenizer, meta_data
 
 
-# [AI] Heuristic default when the user doesn't name a model: pick the deepest one ('d<depth>' tags such as d12,
-# [AI] d20, where depth = number of transformer layers), else the most recently modified directory.
+"""
+[AI] Heuristic default when the user doesn't name a model: pick the deepest one ('d<depth>' tags such as d12,
+d20, where depth = number of transformer layers), else the most recently modified directory.
+"""
 def find_largest_model(checkpoints_dir):
     # attempt to guess the model tag: take the biggest model available
     model_tags = [f for f in os.listdir(checkpoints_dir) if os.path.isdir(os.path.join(checkpoints_dir, f))]
@@ -163,8 +187,10 @@ def find_largest_model(checkpoints_dir):
     # 1) normally all model tags are of the form d<number>, try that first:
     candidates = []
     for model_tag in model_tags:
-        # [AI] re.match anchors at the start of the string, so 'd20' -> depth 20 (names like 'abc_d20' are not
-        # [AI] matched).
+        """
+        [AI] re.match anchors at the start of the string, so 'd20' -> depth 20 (names like 'abc_d20' are not
+        matched).
+        """
         match = re.match(r"d(\d+)", model_tag)
         if match:
             model_depth = int(match.group(1))
@@ -189,8 +215,10 @@ def find_last_step(checkpoint_dir):
 # -----------------------------------------------------------------------------
 # convenience functions that take into account nanochat's directory structure
 
-# [AI] Convenience layer: resolves defaults (largest model tag, latest step) and then builds the model.
-# [AI] Layout on disk: <checkpoints_dir>/<model_tag>/{model,meta,optim}_<step>...
+"""
+[AI] Convenience layer: resolves defaults (largest model tag, latest step) and then builds the model.
+Layout on disk: <checkpoints_dir>/<model_tag>/{model,meta,optim}_<step>...
+"""
 def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None):
     if model_tag is None:
         # guess the model tag by defaulting to the largest model
@@ -206,8 +234,10 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     model, tokenizer, meta_data = build_model(checkpoint_dir, step, device, phase)
     return model, tokenizer, meta_data
 
-# [AI] `source` names the training stage whose checkpoints to use: 'base' = pretrained base model, 'sft' = after
-# [AI] supervised fine-tuning (chat format), 'rl' = after reinforcement learning. Each stage has its own folder.
+"""
+[AI] `source` names the training stage whose checkpoints to use: 'base' = pretrained base model, 'sft' = after
+supervised fine-tuning (chat format), 'rl' = after reinforcement learning. Each stage has its own folder.
+"""
 def load_model(source, *args, **kwargs):
     model_dir = {
         "base": "base_checkpoints",
@@ -218,8 +248,10 @@ def load_model(source, *args, **kwargs):
     checkpoints_dir = os.path.join(base_dir, model_dir)
     return load_model_from_dir(checkpoints_dir, *args, **kwargs)
 
-# [AI] Loads only this rank's optimizer shard (to resume training) without rebuilding the model.
-# [AI] Returns None if no optimizer checkpoint exists, so callers can fall back to a fresh optimizer.
+"""
+[AI] Loads only this rank's optimizer shard (to resume training) without rebuilding the model.
+Returns None if no optimizer checkpoint exists, so callers can fall back to a fresh optimizer.
+"""
 def load_optimizer_state(source, device, rank, model_tag=None, step=None):
     """Load just the optimizer shard for a given rank, without re-loading the model."""
     model_dir = {
