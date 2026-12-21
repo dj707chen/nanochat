@@ -5,8 +5,8 @@ import math
 import torch
 import torch.distributed as dist
 
-# [Codex] Validation needs forward scores only. Disabling gradient recording avoids saving
-#         intermediate activations for a backward pass that will never happen.
+"""[Codex] Validation needs forward scores only. Disabling gradient recording avoids saving
+    intermediate activations for a backward pass that will never happen."""
 @torch.no_grad()
 def evaluate_bpb(model, batches, steps, token_bytes):
     """
@@ -26,8 +26,8 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     It is a 1D tensor of shape (vocab_size,), indicating the number of bytes for
     each token id, or 0 if the token is to not be counted (e.g. special tokens).
     """
-    # [Codex] Keep two running totals on the model device. Summing first gives every byte equal
-    #         weight, including when examples or workers have different amounts of supervised text.
+    """[Codex] Keep two running totals on the model device. Summing first gives every byte equal
+        weight, including when examples or workers have different amounts of supervised text."""
     total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
@@ -36,9 +36,9 @@ def evaluate_bpb(model, batches, steps, token_bytes):
         loss2d = model(x, y, loss_reduction='none')  # [Codex] Keep a loss per target to exclude special tokens before averaging.
         loss2d = loss2d.view(-1) # flatten
         y = y.view(-1) # flatten
-        # [Codex] The conditional can wait for a device result. In exchange, ordinary pretraining
-        #         batches can use the direct lookup below without allocating replacement IDs and an
-        #         extra mask.
+        """[Codex] The conditional can wait for a device result.
+            In exchange, ordinary pretraining batches can use the direct lookup below without
+            allocating replacement IDs and an extra mask."""
         if (y.int() < 0).any(): # mps does not currently have kernel for < 0 for int64, only int32
             # slightly more complex code path if some target tokens are ignore_index (e.g. -1)
             # any target token < 0 is to be ignored: do NOT index token_bytes with negatives
@@ -57,9 +57,9 @@ def evaluate_bpb(model, batches, steps, token_bytes):
             num_bytes2d = token_bytes[y]
             total_nats += (loss2d * (num_bytes2d > 0)).sum()
             total_bytes += num_bytes2d.sum()
-    # [Codex] Reduce the two totals once per evaluation. Averaging worker ratios would give a
-    #         worker with very little valid text as much influence as a worker with many more
-    #         bytes.
+    """[Codex] Reduce the two totals once per evaluation.
+        Averaging worker ratios would give a worker with very little valid text as much influence
+        as a worker with many more bytes."""
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     if world_size > 1:
         dist.all_reduce(total_nats, op=dist.ReduceOp.SUM)
@@ -67,8 +67,8 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     # move both to cpu, calculate bpb and return
     total_nats = total_nats.item()
     total_bytes = total_bytes.item()
-    # [Codex] No scored bytes means the metric is undefined. Otherwise convert natural-log loss to
-    #         bits by dividing by ln(2), then normalize by the actual byte count.
+    """[Codex] No scored bytes means the metric is undefined. Otherwise convert natural-log loss to
+        bits by dividing by ln(2), then normalize by the actual byte count."""
     if total_bytes == 0:
         return float('inf')
     bpb = total_nats / (math.log(2) * total_bytes)

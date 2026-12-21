@@ -10,8 +10,10 @@
 # 3) Example launch with wandb logging, but see below for setting up wandb first:
 # WANDB_RUN=speedrun screen -L -Logfile runs/speedrun.log -S speedrun bash runs/speedrun.sh
 
-# [Codex] Each GPU gets its own training process. Limit CPU math threads per process to reduce
-#         contention with the other workers and the tokenizer. All stages read the same cache path.
+# region [Codex] Each GPU gets its own training process.
+# Limit CPU math threads per process to reduce contention with the other workers and the
+# tokenizer. All stages read the same cache path.
+# endregion
 export OMP_NUM_THREADS=1
 export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"
 mkdir -p $NANOCHAT_BASE_DIR
@@ -23,8 +25,9 @@ mkdir -p $NANOCHAT_BASE_DIR
 command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 # create a .venv local virtual environment (if it doesn't exist)
 [ -d ".venv" ] || uv venv
-# [Codex] Select the CUDA build for this multi-GPU recipe. The Mac recipe in runcpu.sh uses a
-#         different dependency set and a single process.
+# region [Codex] Select the CUDA build for this multi-GPU recipe.
+# The Mac recipe in runcpu.sh uses a different dependency set and a single process.
+# endregion
 uv sync --extra gpu
 # activate venv so that `python` uses the project's venv instead of system python
 source .venv/bin/activate
@@ -54,39 +57,49 @@ python -m nanochat.dataset -n 8
 # Approximately 150 shards are needed for GPT-2 capability pretraining, add 20 for padding.
 # The maximum total number of shards available in the entire dataset is 6542.
 python -m nanochat.dataset -n 170 &
-# [Codex] Save the background job ID immediately so the later wait joins this download. The
-#         downloader skips shards already present from the first invocation.
+# region [Codex] Save the background job ID immediately so the later wait joins this download.
+# The downloader skips shards already present from the first invocation.
+# endregion
 DATASET_DOWNLOAD_PID=$!
 # train the tokenizer with vocab size 2**15 = 32768 on ~2B characters of data
 python -m scripts.tok_train
-# [Codex] Measure bytes per token. This affects both how much text fits in a context and how many
-#         model steps are needed to process a corpus.
+# region [Codex] Measure bytes per token.
+# This affects both how much text fits in a context and how many model steps are needed to
+# process a corpus.
+# endregion
 python -m scripts.tok_eval
 
 # -----------------------------------------------------------------------------
 # Base model (pretraining)
-# [Codex] Finish populating the directory before the training loader takes its snapshot of the file
-#         list. This barrier costs only the download time left after tokenizer work.
+# region [Codex]
+# Finish populating the directory before the training loader takes its snapshot of the file
+# list. This barrier costs only the download time left after tokenizer work.
+# endregion
 echo "Waiting for dataset download to complete..."
 wait $DATASET_DOWNLOAD_PID
 
-# [Codex] Launch one process per GPU. The target ratio sets the token budget from the model's
-#         scaling parameter count. Lowering it to eight shortens training for the same
-#         architecture.
-# [Codex] FP8 targets compatible matrix multiplies. Small or unsupported layers retain their usual
-#         precision. Per-device batch size limits how many sequences' activations each GPU must
-#         hold.
+# region [Codex] Launch one process per GPU.
+# The target ratio sets the token budget from the model's scaling parameter count. Lowering it
+# to eight shortens training for the same architecture.
+# endregion
+# region [Codex] FP8 targets compatible matrix multiplies.
+# Small or unsupported layers retain their usual precision. Per-device batch size limits how
+# many sequences' activations each GPU must hold.
+# endregion
 torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- --depth=24 --target-param-data-ratio=8 --device-batch-size=16 --fp8 --run=$WANDB_RUN
-# [Codex] Score held-out text and downstream tasks after the optimizer stops, so evaluation cost
-#         can be measured separately. Text sampling runs on the primary process.
+# region [Codex]
+# Score held-out text and downstream tasks after the optimizer stops, so evaluation cost
+# can be measured separately. Text sampling runs on the primary process.
+# endregion
 torchrun --standalone --nproc_per_node=8 -m scripts.base_eval -- --device-batch-size=16
 
 # -----------------------------------------------------------------------------
 # SFT (teach the model conversation special tokens, tool use, multiple choice)
 
-# [Codex] Start from the base weights and mask the loss to assistant outputs. Chat evaluation then
-#         loads the SFT checkpoint and includes sequential decoding, which has different costs from
-#         scoring known tokens in parallel.
+# region [Codex] Start from the base weights and mask the loss to assistant outputs.
+# Chat evaluation then loads the SFT checkpoint and includes sequential decoding, which has
+# different costs from scoring known tokens in parallel.
+# endregion
 torchrun --standalone --nproc_per_node=8 -m scripts.chat_sft -- --run=$WANDB_RUN
 torchrun --standalone --nproc_per_node=8 -m scripts.chat_eval -- -i sft
 

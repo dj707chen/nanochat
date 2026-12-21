@@ -50,16 +50,16 @@ from nanochat.engine import Engine
 
 def weight_bytes(model):
     """Bytes of parameters as stored (each decode step reads all of them)."""
-    # [Codex] Sum each parameter's actual storage. Mixed precision makes multiplying the total
-    #         parameter count by one assumed element size inaccurate.
+    """[Codex] Sum each parameter's actual storage. Mixed precision makes multiplying the total
+        parameter count by one assumed element size inaccurate."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
 def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
     """Run one timed generation. Returns dict of measurements."""
     device = engine.model.get_device()
-    # [Codex] Synchronize around measurements so wall time includes completed CUDA work. Reset
-    #         counters without unloading the resident weights, which still contribute to peak
-    #         allocation.
+    """[Codex] Synchronize around measurements so wall time includes completed CUDA work.
+        Reset counters without unloading the resident weights, which still contribute to peak
+        allocation."""
     torch.cuda.reset_peak_memory_stats(device)
     torch.cuda.synchronize(device)
 
@@ -67,9 +67,9 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
                                 max_tokens=decode_tokens, temperature=temperature)
     # The first next() runs the batch=1 prefill, the KV cache replication to
     # batch_size rows, and samples the first token: that is the TTFT.
-    # [Codex] Generators are lazy. Requesting the first result includes allocating the caches,
-    #         processing the prompt and selecting the first token. This is time to first token
-    #         (TTFT).
+    """[Codex] Generators are lazy.
+        Requesting the first result includes allocating the caches, processing the prompt and
+        selecting the first token. This is time to first token (TTFT)."""
     t_start = time.perf_counter()
     next(generator)
     torch.cuda.synchronize(device)
@@ -77,8 +77,8 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
 
     # Every subsequent next() is one decode step for all rows.
     step_times = []
-    # [Codex] Each later yield supplies one token per batch row. Synchronizing every step makes
-    #         latency visible but limits overlap compared with an untimed server.
+    """[Codex] Each later yield supplies one token per batch row. Synchronizing every step makes
+        latency visible but limits overlap compared with an untimed server."""
     while True:
         t0 = time.perf_counter()
         try:
@@ -98,8 +98,8 @@ def build_prompt(tokenizer, num_tokens):
                  "including both the natural and social sciences. Science is a body of "
                  "empirical, theoretical, and practical knowledge about the natural world. ")
     text = paragraph * (num_tokens // 10) # more than enough tokens
-    # [Codex] Trim after encoding to make prompt length identical in token space across batch
-    #         sizes. Tokenizer work is outside the timed generator.
+    """[Codex] Trim after encoding to make prompt length identical in token space across batch
+        sizes. Tokenizer work is outside the timed generator."""
     tokens = tokenizer.encode(text, prepend="<|bos|>")
     assert len(tokens) >= num_tokens, "prompt text too short, increase the repetition"
     return tokens[:num_tokens]
@@ -117,8 +117,8 @@ def main():
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     args = parser.parse_args()
 
-    # [Codex] Timing, peak allocation and hardware limits below all refer to one CUDA device. This
-    #         benchmark cannot report comparable counters on the Mac inference path.
+    """[Codex] Timing, peak allocation and hardware limits below all refer to one CUDA device.
+        This benchmark cannot report comparable counters on the Mac inference path."""
     device_type = autodetect_device_type()
     assert device_type == "cuda", "infer_bench currently assumes a CUDA GPU (for timing and VRAM measurement)"
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
@@ -129,8 +129,8 @@ def main():
     engine = Engine(model, tokenizer)
 
     # Clamp the prompt so prompt + decode fits in the training context
-    # [Codex] Leave room in the trained context for the whole requested continuation. This holds
-    #         the maximum cache length fixed during the sweep.
+    """[Codex] Leave room in the trained context for the whole requested continuation.
+        This holds the maximum cache length fixed during the sweep."""
     max_prompt = config.sequence_len - args.decode_tokens
     prompt_len = min(args.prompt_tokens, max_prompt)
     if prompt_len < args.prompt_tokens:
@@ -146,15 +146,15 @@ def main():
     w_bytes = weight_bytes(model)
     num_params = sum(p.numel() for p in model.parameters())
     kv_store = model.kv_bytes_per_token()
-    # [Codex] KV traffic grows as the sequence extends. Use the midpoint for an estimate of a
-    #         typical step. These are model-based byte counts, not measured device traffic.
+    """[Codex] KV traffic grows as the sequence extends. Use the midpoint for an estimate of a
+        typical step. These are model-based byte counts, not measured device traffic."""
     context_mid = prompt_len + args.decode_tokens // 2 # representative decode context
     kv_read = model.kv_read_bytes(context_mid)
     # tokens/sec ceiling at batch 1: every step must at least re-read weights + KV
     ceiling_bs1 = peak_bw / (w_bytes + kv_read)
     # how many rows of full-context KV fit next to the weights
-    # [Codex] This optimistic capacity estimate accounts for weights and full-length KV rows. Real
-    #         batches also need temporary activations, logits and allocator headroom.
+    """[Codex] This optimistic capacity estimate accounts for weights and full-length KV rows.
+        Real batches also need temporary activations, logits and allocator headroom."""
     max_rows = int((total_vram - w_bytes) / (kv_store * config.sequence_len))
 
     print("=" * 100)
@@ -202,8 +202,8 @@ def main():
     # ------------------------------------------------------------------------
     # Prefill measurement: batch 1, a single decode step, so TTFT ~= prefill time.
     # Prefill is compute-bound, so MFU (not MBU) is its distance from the roofline.
-    # [Codex] Run once to absorb initialization, then measure a separate prefill. The FLOP estimate
-    #         describes the prompt pass while elapsed time also includes the first sample.
+    """[Codex] Run once to absorb initialization, then measure a separate prefill. The FLOP estimate
+        describes the prompt pass while elapsed time also includes the first sample."""
     bench_generate(engine, prompt_tokens, 1, 2, args.temperature) # warmup
     prefill_result = bench_generate(engine, prompt_tokens, 1, 2, args.temperature)
     prefill_time = prefill_result["ttft"]
@@ -226,8 +226,8 @@ def main():
     print("-" * len(header))
     for batch_size in batch_sizes:
         # warmup (cublas autotune, allocator warm, attention kernels)
-        # [Codex] Warm up again for the new batch shape. Different shapes can select different
-        #         matrix kernels and allocation sizes.
+        """[Codex] Warm up again for the new batch shape.
+            Different shapes can select different matrix kernels and allocation sizes."""
         bench_generate(engine, prompt_tokens, batch_size, 8, args.temperature)
         # timed run
         result = bench_generate(engine, prompt_tokens, batch_size, args.decode_tokens, args.temperature)
@@ -236,15 +236,15 @@ def main():
         if num_steps == 0:
             print(f"{batch_size:>6}  all rows terminated during warmup?! skipping")
             continue
-        # [Codex] Time per output token estimates a single row's latency. Aggregate throughput
-        #         counts all rows over the measured duration, so batching can improve throughput
-        #         while increasing latency.
+        """[Codex] Time per output token estimates a single row's latency.
+            Aggregate throughput counts all rows over the measured duration, so batching can
+            improve throughput while increasing latency."""
         tpot = sorted(step_times)[num_steps // 2] # median decode step time
         tok_per_sec = batch_size * num_steps / sum(step_times)
         # MBU: bytes each decode step must move, over what the GPU can move
-        # [Codex] Estimate one weight read shared across the batch plus one cache read per row.
-        #         Divide useful bandwidth and compute by their respective hardware ceilings to see
-        #         which resource is more heavily used.
+        """[Codex] Estimate one weight read shared across the batch plus one cache read per row.
+            Divide useful bandwidth and compute by their respective hardware ceilings to see
+            which resource is more heavily used."""
         bytes_per_step = w_bytes + batch_size * kv_read
         mbu = 100 * (bytes_per_step / tpot) / peak_bw
         # MFU: FLOPs each decode step must do, over what the GPU can do
@@ -268,8 +268,8 @@ def main():
 
     # The last line of stdout is the machine-readable version of the whole run
     print("-" * len(header))
-    # [Codex] Emit the machine-readable result last so callers can parse one JSON line without
-    #         depending on the printed table layout.
+    """[Codex] Emit the machine-readable result last so callers can parse one JSON line without
+        depending on the printed table layout."""
     print(json.dumps(payload))
 
     compute_cleanup()

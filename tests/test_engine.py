@@ -12,8 +12,8 @@ from dataclasses import dataclass
 # -----------------------------------------------------------------------------
 # Mock classes for testing Engine without loading a real model
 
-# [Codex] Small head and layer counts keep the engine's real cache allocation inexpensive. Its
-#         layout depends on this configuration even when the model produces synthetic logits.
+"""[Codex] Small head and layer counts keep the engine's real cache allocation inexpensive.
+    Its layout depends on this configuration even when the model produces synthetic logits."""
 @dataclass
 class MockConfig:
     """Minimal config for Engine tests."""
@@ -40,8 +40,8 @@ class MockModel:
 
     def forward(self, ids, kv_cache=None):
         """Return uniform logits so sampling is spread across vocab."""
-        # [Codex] Simulate the position change from a whole model call. Returning equal logits
-        #         removes all learned preferences and saves the cost of running Transformer layers.
+        """[Codex] Simulate the position change from a whole model call. Returning equal logits
+            removes all learned preferences and saves the cost of running Transformer layers."""
         B, T = ids.shape
         # With FA3, flash_attn_with_kvcache updates cache in-place and we advance position
         if kv_cache is not None:
@@ -58,8 +58,8 @@ class ByteTokenizer:
     """
     def __init__(self):
         # Special tokens start at 256
-        # [Codex] Reserve IDs above the byte range for control tokens. This separates test inputs
-        #         from engine signals without reading a trained BPE vocabulary from disk.
+        """[Codex] Reserve IDs above the byte range for control tokens. This separates test inputs
+            from engine signals without reading a trained BPE vocabulary from disk."""
         self._special_tokens = {
             "<|python_start|>": 256,
             "<|python_end|>": 257,
@@ -84,9 +84,9 @@ class ByteTokenizer:
 
     def decode(self, tokens):
         # Filter out special tokens before decoding
-        # [Codex] Synthetic samples can contain control IDs and incomplete UTF-8. Filter the former
-        #         and allow replacement characters so decoding arbitrary random sequences stays
-        #         defined.
+        """[Codex] Synthetic samples can contain control IDs and incomplete UTF-8.
+            Filter the former and allow replacement characters so decoding arbitrary random
+            sequences stays defined."""
         byte_tokens = [t for t in tokens if t < 256]
         return bytes(byte_tokens).decode("utf-8", errors="replace")
 
@@ -98,8 +98,8 @@ def test_kv_cache_basic():
     head_dim = 5
     num_layers = 6
 
-    # [Codex] Each of the two buffers needs layers × batch × capacity × heads × head_dim elements.
-    #         Use distinct axis sizes to help expose accidental transposes.
+    """[Codex] Each of the two buffers needs layers × batch × capacity × heads × head_dim elements.
+        Use distinct axis sizes to help expose accidental transposes."""
     kv_cache = KVCache(
         batch_size=batch_size,
         num_heads=num_heads,
@@ -116,8 +116,8 @@ def test_kv_cache_basic():
     assert kv_cache.v_cache.shape == (num_layers, batch_size, seq_len, num_heads, head_dim)
 
     # Test advance
-    # [Codex] The cursor counts occupied positions. Advancing and resetting that counter should let
-    #         the engine reuse the allocated storage across requests.
+    """[Codex] The cursor counts occupied positions. Advancing and resetting that counter should let
+        the engine reuse the allocated storage across requests."""
     kv_cache.advance(10)
     assert kv_cache.get_pos() == 10
 
@@ -147,8 +147,8 @@ def test_kv_cache_prefill():
         head_dim=head_dim, num_layers=num_layers, device="cpu", dtype=torch.float32,
     )
     # Write some data to source cache
-    # [Codex] Use different constant values to expose a key/value swap. Only 16 positions hold a
-    #         prompt, even though the source allocation has room for 32.
+    """[Codex] Use different constant values to expose a key/value swap.
+        Only 16 positions hold a prompt, even though the source allocation has room for 32."""
     src_cache.k_cache[0, 0, :16, :, :] = 1.0
     src_cache.v_cache[0, 0, :16, :, :] = 2.0
     src_cache.advance(16)
@@ -160,8 +160,8 @@ def test_kv_cache_prefill():
     )
 
     # Prefill
-    # [Codex] Copying a processed prefix into a larger cache trades memory traffic for skipping
-    #         another model pass over the prompt. Check the cursor as well as the copied numbers.
+    """[Codex] Copying a processed prefix into a larger cache trades memory traffic for skipping
+        another model pass over the prompt. Check the cursor as well as the copied numbers."""
     dst_cache.prefill(src_cache)
 
     # Check position was copied
@@ -194,8 +194,8 @@ def test_multi_sample_first_token_diversity():
     num_samples = 16
 
     # Collect the first generated token from each sample
-    # [Codex] Stop after the first column. This isolates the transition from a shared prompt to
-    #         independent samples and avoids paying for the rest of the decode loop.
+    """[Codex] Stop after the first column. This isolates the transition from a shared prompt to
+        independent samples and avoids paying for the rest of the decode loop."""
     first_tokens = []
     gen = engine.generate(
         prompt_tokens,
@@ -223,8 +223,8 @@ def test_seed_reproducibility():
     engine = Engine(model, ByteTokenizer())
     prompt = [261, 72, 101, 108, 108, 111]  # <bos> + "Hello"
 
-    # [Codex] Repeating the entire request checks that a seed resets the sampling sequence even
-    #         after a previous call has consumed random draws.
+    """[Codex] Repeating the entire request checks that a seed resets the sampling sequence even
+        after a previous call has consumed random draws."""
     for seed in [1, 42, 123, 999]:
         r1, _ = engine.generate_batch(prompt, max_tokens=5, seed=seed)
         r2, _ = engine.generate_batch(prompt, max_tokens=5, seed=seed)
@@ -238,8 +238,8 @@ def test_temperature_zero_determinism():
     engine = Engine(model, ByteTokenizer())
     prompt = [261, 72, 101, 108, 108, 111]
 
-    # [Codex] At zero temperature the engine uses argmax. Tied logits make this a useful check that
-    #         the deterministic selection path ignores the generator seed.
+    """[Codex] At zero temperature the engine uses argmax. Tied logits make this a useful check that
+        the deterministic selection path ignores the generator seed."""
     r1, _ = engine.generate_batch(prompt, temperature=0.0, max_tokens=5, seed=1)
     r2, _ = engine.generate_batch(prompt, temperature=0.0, max_tokens=5, seed=42)
     r3, _ = engine.generate_batch(prompt, temperature=0.0, max_tokens=5, seed=123)
@@ -252,8 +252,8 @@ def test_max_tokens_respected():
     engine = Engine(model, ByteTokenizer())
     prompt = [261, 72, 101, 108, 108, 111]
 
-    # [Codex] The returned sequence includes the prompt. Subtract its length to measure the decode
-    #         budget, allowing an end token to stop generation early.
+    """[Codex] The returned sequence includes the prompt. Subtract its length to measure the decode
+        budget, allowing an end token to stop generation early."""
     for max_tokens in [1, 4, 16, 64]:
         results, _ = engine.generate_batch(prompt, max_tokens=max_tokens)
         num_generated_tokens = len(results[0]) - len(prompt)
@@ -266,8 +266,8 @@ def test_num_samples_count():
     engine = Engine(model, ByteTokenizer())
     prompt = [261, 72, 101, 108, 108, 111]
 
-    # [Codex] Vary the batch width while keeping the decode short. Each sample needs its own
-    #         continuation and cache space, even if every sample starts with the same prompt.
+    """[Codex] Vary the batch width while keeping the decode short. Each sample needs its own
+        continuation and cache space, even if every sample starts with the same prompt."""
     for num_samples in [1, 4, 16, 64]:
         results, _ = engine.generate_batch(prompt, num_samples=num_samples, max_tokens=3)
         assert len(results) == num_samples, f"Expected {num_samples} sequences from {num_samples} samples, got {len(results)}"
@@ -279,8 +279,8 @@ def test_different_seeds_introduce_variation_when_temperature_nonzero():
     engine = Engine(model, ByteTokenizer())
     prompt = [261, 72, 101, 108, 108, 111]  # <bos> + "Hello"
 
-    # [Codex] Count distinct completions across multiple seeds. Requiring at least two allows
-    #         chance collisions while catching a sampler that ignores randomness altogether.
+    """[Codex] Count distinct completions across multiple seeds. Requiring at least two allows
+        chance collisions while catching a sampler that ignores randomness altogether."""
     outputs = set()
 
     for seed in [1, 42, 123, 999, 1000, 1001, 1002, 1003, 1004, 1005]:

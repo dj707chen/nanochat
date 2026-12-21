@@ -22,8 +22,8 @@ import torch.nn.functional as F
 # =============================================================================
 def _load_flash_attention_3():
     """Try to load Flash Attention 3."""
-    # [Codex] A CPU or Apple GPU can enter the standard PyTorch path immediately, avoiding a kernel
-    #         download or initialization of CUDA-specific code.
+    """[Codex] A CPU or Apple GPU can enter the standard PyTorch path immediately, avoiding a kernel
+        download or initialization of CUDA-specific code."""
     if not torch.cuda.is_available():
         return None
     try:
@@ -55,8 +55,8 @@ HAS_FA3 = _fa3 is not None
 _override_impl = None
 
 
-# [Codex] Resolve the backend once outside the per-layer forward path. Both hardware support and
-#         activation precision matter. Tests can force either route for numerical comparisons.
+"""[Codex] Resolve the backend once outside the per-layer forward path. Both hardware support and
+    activation precision matter. Tests can force either route for numerical comparisons."""
 def _resolve_use_fa3():
     """Decide once whether to use FA3, based on availability, override, and dtype."""
     if _override_impl == 'fa3':
@@ -87,15 +87,15 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
     Tk = k.size(2)
     window = window_size[0]
 
-    # [Codex] For a whole causal sequence, query i may read columns 0 through i. The built-in
-    #         causal flag lets the backend implement that triangle without allocating an explicit
-    #         T-by-T mask here.
+    """[Codex] For a whole causal sequence, query i may read columns 0 through i.
+        The built-in causal flag lets the backend implement that triangle without allocating an
+        explicit T-by-T mask here."""
     if (window < 0 or window >= Tq) and Tq == Tk:
         return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=enable_gqa)
 
-    # [Codex] During single-token decoding K and V already end at the new token. A triangular mask
-    #         starting at column zero would hide the history. Slice the allowed suffix first and
-    #         let this query read it all.
+    """[Codex] During single-token decoding K and V already end at the new token.
+        A triangular mask starting at column zero would hide the history. Slice the allowed
+        suffix first and let this query read it all."""
     if Tq == 1:
         if window >= 0 and window < Tk:
             # window is "left" tokens we need to include (window + 1) keys total
@@ -104,18 +104,18 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
             v = v[:, :, start:, :]
         return F.scaled_dot_product_attention(q, k, v, is_causal=False, enable_gqa=enable_gqa)
 
-    # [Codex] A chunk of Tq new tokens ends at Tk. With three cached tokens and two new ones, query
-    #         rows are absolute positions 3 and 4. Align the mask to those positions before
-    #         excluding the future.
+    """[Codex] A chunk of Tq new tokens ends at Tk.
+        With three cached tokens and two new ones, query rows are absolute positions 3 and 4.
+        Align the mask to those positions before excluding the future."""
     device = q.device
     # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
     row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
     col_idx = torch.arange(Tk, device=device).unsqueeze(0)
     mask = col_idx <= row_idx
 
-    # [Codex] Boolean True means "allowed" in PyTorch SDPA. Intersect the causal mask with the left
-    #         boundary. The dense mask still needs Tq*Tk entries even if only a narrow band remains
-    #         visible.
+    """[Codex] Boolean True means "allowed" in PyTorch SDPA.
+        Intersect the causal mask with the left boundary. The dense mask still needs Tq*Tk
+        entries even if only a narrow band remains visible."""
     if window >= 0 and window < Tk:
         mask = mask & ((row_idx - col_idx) <= window)
 
@@ -139,13 +139,13 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     if USE_FA3:
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
-    # [Codex] PyTorch treats the final two axes as matrices. The transposes create views, putting
-    #         head before time without a data copy here. One call computes all batches and heads.
+    """[Codex] PyTorch treats the final two axes as matrices. The transposes create views, putting
+        head before time without a data copy here. One call computes all batches and heads."""
     q = q.transpose(1, 2)
     k = k.transpose(1, 2)
     v = v.transpose(1, 2)
-    # [Codex] When query heads outnumber K/V heads, each group of queries consults the same K/V
-    #         vectors. The cache stores just those distinct heads.
+    """[Codex] When query heads outnumber K/V heads, each group of queries consults the same K/V
+        vectors. The cache stores just those distinct heads."""
     enable_gqa = q.size(1) != k.size(1)
     y = _sdpa_attention(q, k, v, window_size, enable_gqa)
     return y.transpose(1, 2)  # back to (B, T, H, D)
@@ -175,20 +175,20 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
             causal=causal, window_size=window_size
         )
 
-    # [Codex] All examples advance together, so one cursor determines every slice. Reading this
-    #         scalar in Python can force a device synchronization at each layer.
+    """[Codex] All examples advance together, so one cursor determines every slice.
+        Reading this scalar in Python can force a device synchronization at each layer."""
     B, T_new, H, D = q.shape
     pos = cache_seqlens[0].item()  # assume uniform position across batch
 
-    # [Codex] Append in place into reserved storage. This avoids allocating and copying the full
-    #         growing prefix at each step. The caller must allocate enough positions before
-    #         generation.
+    """[Codex] Append in place into reserved storage.
+        This avoids allocating and copying the full growing prefix at each step. The caller must
+        allocate enough positions before generation."""
     if k is not None and v is not None:
         k_cache[:, pos:pos+T_new, :, :] = k
         v_cache[:, pos:pos+T_new, :, :] = v
 
-    # [Codex] Exclude unfilled capacity from softmax. Even zero-filled keys could otherwise receive
-    #         positive probability, diluting the weights on real tokens.
+    """[Codex] Exclude unfilled capacity from softmax. Even zero-filled keys could otherwise receive
+        positive probability, diluting the weights on real tokens."""
     end_pos = pos + T_new
     k_full = k_cache[:, :end_pos, :, :]
     v_full = v_cache[:, :end_pos, :, :]

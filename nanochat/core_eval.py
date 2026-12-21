@@ -16,8 +16,8 @@ import torch.distributed as dist
 
 def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a multiple choice question"""
-    # [Codex] Repeat the same demonstrations and question for each possible answer. Each rendered
-    #         sequence is a candidate for parallel scoring in a single forward pass.
+    """[Codex] Repeat the same demonstrations and question for each possible answer.
+        Each rendered sequence is a candidate for parallel scoring in a single forward pass."""
     template_str = """
 {%- for example in fewshot_examples -%}
 {{ example.query }}{{ continuation_delimiter }}{{ example.choices[example.gold] }}
@@ -37,8 +37,8 @@ def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
 
 def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a schema question"""
-    # [Codex] Here the context varies and the answer stays fixed. Scoring only the common ending
-    #         asks which context makes that continuation most likely.
+    """[Codex] Here the context varies and the answer stays fixed.
+        Scoring only the common ending asks which context makes that continuation most likely."""
     template_str = """
 {%- for example in fewshot_examples -%}
 {{ example.context_options[example.gold] }}{{ continuation_delimiter }}{{ example.continuation }}
@@ -63,8 +63,8 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     Notice that we manually trim the context in the template,
     which in some datasets seems to have trailing whitespace (which we don't want).
     """
-    # [Codex] Render the question both with and without the reference ending. The difference in
-    #         token lengths locates the span to grade without assuming one token per word.
+    """[Codex] Render the question both with and without the reference ending. The difference in
+        token lengths locates the span to grade without assuming one token per word."""
     template_str = """
 {%- for example in fewshot_examples -%}
 {{ example.context | trim }}{{ continuation_delimiter }}{{ example.continuation }}
@@ -94,8 +94,8 @@ def find_common_length(token_sequences, direction='left'):
     Find the length of the common prefix or suffix across token sequences
     - direction: 'left' for prefix, 'right' for suffix
     """
-    # [Codex] Scan token IDs until a mismatch. Byte-pair merges at a text boundary can change the
-    #         number of shared tokens, so counting characters would give the wrong indices.
+    """[Codex] Scan token IDs until a mismatch. Byte-pair merges at a text boundary can change the
+        number of shared tokens, so counting characters would give the wrong indices."""
     min_len = min(len(seq) for seq in token_sequences)
     indices = {
         'left': range(min_len),
@@ -111,9 +111,9 @@ def find_common_length(token_sequences, direction='left'):
 
 def stack_sequences(tokens, pad_token_id):
     """Stack up a list of token sequences, pad to longest on the right"""
-    # [Codex] Pad to the longest candidate in this question. Short rows incur extra compute, but
-    #         one dense batch can score all choices in parallel. The scoring slices exclude the
-    #         padding.
+    """[Codex] Pad to the longest candidate in this question.
+        Short rows incur extra compute, but one dense batch can score all choices in parallel.
+        The scoring slices exclude the padding."""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
     input_ids = torch.full((bsz, seq_len), pad_token_id, dtype=torch.long)
     for i, x in enumerate(tokens):
@@ -125,8 +125,8 @@ def batch_sequences_mc(tokenizer, prompts):
     # In multiple choice, contexts are the same but the continuation is different (common prefix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     # figure out the start and end of each continuation
-    # [Codex] Skip the common question prefix. The remaining interval can have a different length
-    #         for each candidate, so keep a separate end index for every row.
+    """[Codex] Skip the common question prefix. The remaining interval can have a different length
+        for each candidate, so keep a separate end index for every row."""
     answer_start_idx = find_common_length(tokens, direction='left')
     start_indices = [answer_start_idx] * len(prompts)
     end_indices = [len(x) for x in tokens]
@@ -137,8 +137,8 @@ def batch_sequences_schema(tokenizer, prompts):
     # In schema tasks, contexts vary but continuation is the same (common suffix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     # figure out the start and end of each context
-    # [Codex] For a shared ending, work backward from each row's own length. A longer context
-    #         shifts the start of the answer even though its token count is fixed.
+    """[Codex] For a shared ending, work backward from each row's own length.
+        A longer context shifts the start of the answer even though its token count is fixed."""
     suffix_length = find_common_length(tokens, direction='right')
     end_indices = [len(x) for x in tokens]
     start_indices = [ei - suffix_length for ei in end_indices]
@@ -150,8 +150,8 @@ def batch_sequences_lm(tokenizer, prompts):
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     tokens_without, tokens_with = tokens
     start_idx, end_idx = len(tokens_without), len(tokens_with)
-    # [Codex] Check that tokenizing the combined text preserved every prefix ID. Only the full row
-    #         needs a model pass once the answer boundary is known.
+    """[Codex] Check that tokenizing the combined text preserved every prefix ID.
+        Only the full row needs a model pass once the answer boundary is known."""
     assert start_idx < end_idx, "prompt without is supposed to be a prefix of prompt with"
     assert tokens_without == tokens_with[:start_idx], "prompt without is supposed to be a prefix of prompt with"
     # we only need the with continuation prompt in the LM task, i.e. batch size of 1
@@ -164,13 +164,13 @@ def forward_model(model, input_ids):
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
     """
-    # [Codex] Use the correct prefix at every position to score all next tokens together. No
-    #         sampling loop or KV cache is necessary when the reference completion is known.
+    """[Codex] Use the correct prefix at every position to score all next tokens together.
+        No sampling loop or KV cache is necessary when the reference completion is known."""
     batch_size, seq_len = input_ids.size()
     outputs = model(input_ids)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
-    # [Codex] roll pairs logit t with token t+1. The last slot wraps to the first token, so
-    #         invalidate that artificial pair below before computing any scores.
+    """[Codex] roll pairs logit t with token t+1. The last slot wraps to the first token, so
+        invalidate that artificial pair below before computing any scores."""
     target_ids = torch.roll(input_ids, shifts=-1, dims=1)
     # Calculate cross entropy at all positions
     losses = torch.nn.functional.cross_entropy(
@@ -196,8 +196,8 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     # Sample few-shot examples (excluding current item)
     fewshot_examples = []
     if num_fewshot > 0:
-        # [Codex] A seed tied to the example index makes demonstrations independent of worker
-        #         count. More demonstrations increase prompt length and therefore attention work.
+        """[Codex] A seed tied to the example index makes demonstrations independent of worker
+            count. More demonstrations increase prompt length and therefore attention work."""
         rng = random.Random(1234 + idx)
         available_indices = [i for i in range(len(data)) if i != idx]
         fewshot_indices = rng.sample(available_indices, num_fewshot)
@@ -221,9 +221,9 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     if hasattr(model, 'max_seq_len') and model.max_seq_len is not None:
         max_tokens = model.max_seq_len
         new_tokens, new_start_idxs, new_end_idxs = [], [], []
-        # [Codex] Keep the most recent tokens when the model advertises a length limit. Subtract
-        #         exactly the removed prefix length from both boundaries to keep the scored span
-        #         aligned.
+        """[Codex] Keep the most recent tokens when the model advertises a length limit.
+            Subtract exactly the removed prefix length from both boundaries to keep the scored
+            span aligned."""
         for t, s, e in zip(tokens, start_idxs, end_idxs):
             if len(t) > max_tokens:
                 num_to_crop = len(t) - max_tokens
@@ -252,16 +252,16 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
         si = start_idxs[0]
         ei = end_idxs[0]
         # predictions[i] predict input_ids[i+1] autoregressively
-        # [Codex] Output row si-1 predicts token si. Requiring every token to match gives a single
-        #         exact-match result for this example.
+        """[Codex] Output row si-1 predicts token si.
+            Requiring every token to match gives a single exact-match result for this example."""
         predicted_tokens = predictions[0, si-1:ei-1]
         actual_tokens = input_ids[0, si:ei]
         is_correct = torch.all(predicted_tokens == actual_tokens).item()
     elif task_type in ['multiple_choice', 'schema']:
         # For MC/schema: find the option with lowest average loss
-        # [Codex] Compare mean loss per answer token. A sum alone would penalize long choices for
-        #         having more terms. Reading each scalar with item() can synchronize the
-        #         accelerator.
+        """[Codex] Compare mean loss per answer token.
+            A sum alone would penalize long choices for having more terms. Reading each scalar
+            with item() can synchronize the accelerator."""
         mean_losses = [losses[i, si-1:ei-1].mean().item()
                         for i, (si, ei) in enumerate(zip(start_idxs, end_idxs))]
         pred_idx = mean_losses.index(min(mean_losses))
@@ -279,8 +279,8 @@ def evaluate_task(model, tokenizer, data, device, task_meta):
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
-    # [Codex] Give each rank a disjoint stride of examples. The zero-filled vectors can be summed
-    #         once at the end because exactly one rank writes each entry.
+    """[Codex] Give each rank a disjoint stride of examples. The zero-filled vectors can be summed
+        once at the end because exactly one rank writes each entry."""
     correct = torch.zeros(len(data), dtype=torch.float32, device=device)
     # stride the examples to each rank
     for idx in range(rank, len(data), world_size):

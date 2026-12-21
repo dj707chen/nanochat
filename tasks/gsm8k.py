@@ -18,8 +18,8 @@ import re
 from tasks.common import Task, load_hub_dataset
 
 
-# [Codex] Compile the pattern once for repeated grading. The marker distinguishes the reported
-#         answer from intermediate numbers in the worked solution.
+"""[Codex] Compile the pattern once for repeated grading. The marker distinguishes the reported
+    answer from intermediate numbers in the worked solution."""
 GSM_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
 def extract_answer(completion):
     """
@@ -41,9 +41,9 @@ class GSM8K(Task):
         super().__init__(**kwargs)
         assert subset in ["main", "socratic"], "GSM8K subset must be main|socratic"
         assert split in ["train", "test"], "GSM8K split must be train|test"
-        # [Codex] A seeded order makes a sampled subset repeatable. Each example requires
-        #         generating a solution, so the number and length of sampled completions dominate
-        #         evaluation time.
+        """[Codex] A seeded order makes a sampled subset repeatable.
+            Each example requires generating a solution, so the number and length of sampled
+            completions dominate evaluation time."""
         self.ds = load_hub_dataset("openai/gsm8k", subset, split=split).shuffle(seed=42)
 
     @property
@@ -60,9 +60,9 @@ class GSM8K(Task):
         answer = row['answer'] # string of the full solution and the answer after #### marker
         # Create and return the Conversation object
         # This is tricky because GSM8K uses tool calls, which we need to parse here.
-        # [Codex] Capturing parentheses keep the calculator spans in the split result. Preserve
-        #         their order among the prose so later tokenization can mark who supplied each
-        #         token.
+        """[Codex] Capturing parentheses keep the calculator spans in the split result.
+            Preserve their order among the prose so later tokenization can mark who supplied each
+            token."""
         assistant_message_parts = []
         parts = re.split(r'(<<[^>]+>>)', answer)
         for part in parts:
@@ -75,9 +75,9 @@ class GSM8K(Task):
                 else:
                     expr, result = inner, ""
                 # Add the tool call as a part
-                # [Codex] Store the expression separately from the returned value. The model learns
-                #         to request a calculation, while the training mask excludes the tool's
-                #         reply. Both still occupy context.
+                """[Codex] Store the expression separately from the returned value.
+                    The model learns to request a calculation, while the training mask excludes
+                    the tool's reply. Both still occupy context."""
                 assistant_message_parts.append({"type": "python", "text": expr})
                 # Add the result as a part
                 assistant_message_parts.append({"type": "python_output", "text": result})
@@ -111,9 +111,9 @@ class GSM8K(Task):
         assert isinstance(assistant_message['content'], list), "This is expected to be a list of parts"
         last_text_part = assistant_message['content'][-1]['text'] # this contains the final answer in GSM8K
         # Extract both the ground truth answer and the predicted answer
-        # [Codex] Compare normalized strings. Commas disappear, but "10" and "10.0" remain
-        #         distinct. A missing marker returns None, so the comparison assumes a well-formed
-        #         reference.
+        """[Codex] Compare normalized strings.
+            Commas disappear, but "10" and "10.0" remain distinct. A missing marker returns None,
+            so the comparison assumes a well-formed reference."""
         ref_num = extract_answer(last_text_part)
         pred_num = extract_answer(assistant_response)
         # Compare and return the success as int
@@ -125,8 +125,8 @@ class GSM8K(Task):
         Used during RL. To keep things simple, just re-use the evaluation above.
         Later this could be made more complex (e.g. format matching etc.)
         """
-        # [Codex] Convert the single outcome for the whole sequence into a scalar reward. This is
-        #         cheap to compute but gives no partial credit for correct intermediate steps.
+        """[Codex] Convert the single outcome for the whole sequence into a scalar reward.
+            This is cheap to compute but gives no partial credit for correct intermediate steps."""
         is_correct = self.evaluate(conversation, assistant_response)
         is_correct_float = float(is_correct)
         return is_correct_float

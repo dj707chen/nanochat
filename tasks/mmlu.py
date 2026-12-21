@@ -16,8 +16,8 @@ class MMLU(Task):
         assert split in ["auxiliary_train", "validation", "dev", "test"], f"split {split} must be auxiliary_train|validation|dev|test"
         self.subset = subset
         self.split = split
-        # [Codex] Load the combined subjects and shuffle before slicing. The fixed seed makes small
-        #         runs comparable, though a short slice need not represent every subject equally.
+        """[Codex] Load the combined subjects and shuffle before slicing. The fixed seed makes small
+            runs comparable, though a short slice need not represent every subject equally."""
         self.ds = load_hub_dataset("cais/mmlu", subset, split=split).shuffle(seed=42)
 
     @property
@@ -28,9 +28,9 @@ class MMLU(Task):
         return len(self.ds)
 
     def get_example(self, index):
-        # [Codex] Convert a numeric class index into the text the model should predict. For
-        #         instance, index 2 selects C, so the tokenizer sees the same letter in the prompt
-        #         and the answer.
+        """[Codex] Convert a numeric class index into the text the model should predict.
+            For instance, index 2 selects C, so the tokenizer sees the same letter in the prompt
+            and the answer."""
         row = self.ds[index]
         question = row["question"] # the question text
         choices = row["choices"] # the text of each choice
@@ -44,8 +44,8 @@ class MMLU(Task):
             {"role": "user", "content": user_message},
             {"role": "assistant", "content": assistant_message}
         ]
-        # [Codex] Keep the subject and allowed answers as metadata. This permits grouping scores
-        #         and restricting the prediction without spending context tokens on these fields.
+        """[Codex] Keep the subject and allowed answers as metadata. This permits grouping scores
+            and restricting the prediction without spending context tokens on these fields."""
         conversation = {
             "messages": messages,
             "subject": subject, # might be useful later for grouping metrics by subject
@@ -56,8 +56,8 @@ class MMLU(Task):
     def evaluate(self, conversation, assistant_response):
         # the assert here is not strictly speaking needed, but currently the way we eval, we expect this to be true
         # I'm going to leave the assert here to prevent footguns, but possibly in the future can remove it.
-        # [Codex] The categorical evaluator can choose among four token scores in a single forward
-        #         pass. Once that choice has been decoded, grading only needs a label comparison.
+        """[Codex] The categorical evaluator can choose among four token scores in a single forward
+            pass. Once that choice has been decoded, grading only needs a label comparison."""
         assert assistant_response in self.letters, f"MMLU answer {assistant_response} is expected to be one of {self.letters}"
         assistant_message = conversation['messages'][-1]['content'] # e.g. "A"
         return assistant_response == assistant_message

@@ -12,24 +12,24 @@ from nanochat.execution import execute_code
 
 
 def test_happy_path():
-    # [Codex] Each call pays for interpreter startup. The simplest successful program checks that
-    #         output, including its trailing newline, crosses the process boundary intact.
+    """[Codex] Each call pays for interpreter startup. The simplest successful program checks that
+        output, including its trailing newline, crosses the process boundary intact."""
     result = execute_code("print('hello world')")
     assert result.success
     assert result.stdout == "hello world\n"
 
 
 def test_exception_is_captured():
-    # [Codex] A failing child should report the Python exception as data so the parent can continue
-    #         scoring other candidates.
+    """[Codex] A failing child should report the Python exception as data so the parent can continue
+        scoring other candidates."""
     result = execute_code("1/0")
     assert not result.success
     assert "ZeroDivisionError" in result.error
 
 
 def test_timeout_kills_infinite_loop():
-    # [Codex] The loop cannot finish on its own. Allow some extra wall time for process startup and
-    #         cleanup while still detecting a timeout that returns too late.
+    """[Codex] The loop cannot finish on its own. Allow some extra wall time for process startup and
+        cleanup while still detecting a timeout that returns too late."""
     start = time.time()
     result = execute_code("while True: pass", timeout=2.0)
     elapsed = time.time() - start
@@ -38,16 +38,16 @@ def test_timeout_kills_infinite_loop():
 
 
 def test_memory_limit():
-    # [Codex] The child requests 1 GiB against a 256 MiB limit. The guard skips resource limits on
-    #         macOS, where this test can allocate the full amount and its expected failure is not
-    #         enforced.
+    """[Codex] The child requests 1 GiB against a 256 MiB limit.
+        The guard skips resource limits on macOS, where this test can allocate the full amount
+        and its expected failure is not enforced."""
     result = execute_code("x = bytearray(1024 * 1024 * 1024)")
     assert not result.success
     assert result.memory_exceeded
 
 
-# [Codex] Each case starts a separate child and expects a particular operation to fail. These
-#         probes cover a small set of functions and cannot establish that arbitrary code is safe.
+"""[Codex] Each case starts a separate child and expects a particular operation to fail.
+    These probes cover a small set of functions and cannot establish that arbitrary code is safe."""
 @pytest.mark.parametrize("evil", [
     "import os; os.system('echo pwned')",
     "import shutil; shutil.rmtree('/tmp')",
@@ -61,23 +61,23 @@ def test_destructive_functions_disabled(evil):
 
 
 def test_stdin_disabled():
-    # [Codex] A blocking read would waste the whole execution budget. Check that a program asking
-    #         for interactive input cannot complete normally.
+    """[Codex] A blocking read would waste the whole execution budget.
+        Check that a program asking for interactive input cannot complete normally."""
     result = execute_code("input()")
     assert not result.success
 
 
 def test_writes_go_to_tempdir():
-    # [Codex] The child should see its own relative write, while the parent working directory stays
-    #         clean. This checks the temporary working directory used for each run.
+    """[Codex] The child should see its own relative write, while the parent working directory stays
+        clean. This checks the temporary working directory used for each run."""
     result = execute_code("open('landmine.txt', 'w').write('x'); print(open('landmine.txt').read())")
     assert result.success and result.stdout == "x\n"
     assert not os.path.exists("landmine.txt"), "file leaked outside the sandbox tempdir"
 
 
 def test_environment_is_scrubbed():
-    # [Codex] Add a recognizable dummy variable only for this test. The finally block restores the
-    #         parent environment even if the assertion about the child fails.
+    """[Codex] Add a recognizable dummy variable only for this test. The finally block restores the
+        parent environment even if the assertion about the child fails."""
     os.environ["FAKE_SECRET_KEY"] = "hunter2"
     try:
         result = execute_code("import os; print('FAKE_SECRET_KEY' in os.environ)")
@@ -89,15 +89,15 @@ def test_environment_is_scrubbed():
 def test_tricky_string_content():
     # quotes, backslashes and braces must survive being embedded into the runner
     tricky = '''s = 'it\\'s "quoted" \\\\ {braces} \\n'; print(len(s))'''
-    # [Codex] Exercise the code transport with embedded delimiters. The child should parse the
-    #         original string even after the runner wraps it in a second Python program.
+    """[Codex] Exercise the code transport with embedded delimiters. The child should parse the
+        original string even after the runner wraps it in a second Python program."""
     result = execute_code(tricky)
     assert result.success
 
 
 def test_fresh_globals():
     # user code must not see the guard prelude's imports
-    # [Codex] Check whether the candidate sees the runner's GUARD name. This checks one name in its
-    #         namespace, without trying to enumerate every object the child can reach.
+    """[Codex] Check whether the candidate sees the runner's GUARD name. This checks one name in its
+        namespace, without trying to enumerate every object the child can reach."""
     result = execute_code("print('GUARD' in dir())")
     assert result.success and result.stdout.strip() == "False"

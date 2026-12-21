@@ -57,8 +57,8 @@ def list_parquet_files(data_dir=None, warn_on_legacy=False):
         # attempt a fallback to the legacy data directory
         data_dir = os.path.join(base_dir, "base_data")
 
-    # [Codex] Sorting keeps the split stable across filesystem enumeration orders. The fixed
-    #         high-numbered validation file sorts after every training shard.
+    """[Codex] Sorting keeps the split stable across filesystem enumeration orders.
+        The fixed high-numbered validation file sorts after every training shard."""
     parquet_files = sorted([
         f for f in os.listdir(data_dir)
         if f.endswith('.parquet') and not f.endswith('.tmp')
@@ -74,13 +74,13 @@ def parquets_iter_batched(split, start=0, step=1):
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
     parquet_paths = list_parquet_files()
-    # [Codex] Reserve the final shard for validation. A training run needs at least one other file
-    #         or there are no documents left to feed the loader.
+    """[Codex] Reserve the final shard for validation. A training run needs at least one other file
+        or there are no documents left to feed the loader."""
     parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
     for filepath in parquet_paths:
         pf = pq.ParquetFile(filepath)
-        # [Codex] Materialize a row group at a time. This amortizes Parquet decompression over many
-        #         documents without requiring all shards to fit in RAM.
+        """[Codex] Materialize a row group at a time. This amortizes Parquet decompression over many
+            documents without requiring all shards to fit in RAM."""
         for rg_idx in range(start, pf.num_row_groups, step):
             rg = pf.read_row_group(rg_idx)
             texts = rg.column('text').to_pylist()
@@ -93,8 +93,8 @@ def download_single_file(index):
     # Construct the local filepath for this file and skip if it already exists
     filename = index_to_filename(index)
     filepath = os.path.join(DATA_DIR, filename)
-    # [Codex] Reuse completed shards across runs. Temporary files have a different suffix so the
-    #         training loader never mistakes a partial download for a complete Parquet file.
+    """[Codex] Reuse completed shards across runs. Temporary files have a different suffix so the
+        training loader never mistakes a partial download for a complete Parquet file."""
     if os.path.exists(filepath):
         print(f"Skipping {filepath} (already exists)")
         return True
@@ -107,8 +107,8 @@ def download_single_file(index):
     max_attempts = 5
     for attempt in range(1, max_attempts + 1):
         try:
-            # [Codex] Streaming holds one chunk at a time in Python. Writing to a sibling temporary
-            #         file lets rename publish the finished shard in one filesystem operation.
+            """[Codex] Streaming holds one chunk at a time in Python. Writing to a sibling temporary
+                file lets rename publish the finished shard in one filesystem operation."""
             response = requests.get(url, stream=True, timeout=30)
             response.raise_for_status()
             # Write to temporary file first
@@ -132,9 +132,9 @@ def download_single_file(index):
                     except:
                         pass
             # Try a few times with exponential backoff: 2^attempt seconds
-            # [Codex] Back off exponentially between failures to avoid hammering the host during
-            #         transient outages. A failed worker returns False so the final count can
-            #         expose incomplete data.
+            """[Codex] Back off exponentially between failures to avoid hammering the host during
+                transient outages. A failed worker returns False so the final count can
+                expose incomplete data."""
             if attempt < max_attempts:
                 wait_time = 2 ** attempt
                 print(f"Waiting {wait_time} seconds before retry...")
@@ -161,9 +161,9 @@ if __name__ == "__main__":
     ids_to_download = list(range(num_train_shards))
     ids_to_download.append(MAX_SHARD) # always download the validation shard
 
-    # [Codex] Independent shard downloads can overlap network waits. More workers also compete for
-    #         the same bandwidth and disk. The parent collects a success flag for each requested
-    #         file.
+    """[Codex] Independent shard downloads can overlap network waits.
+        More workers also compete for the same bandwidth and disk. The parent collects a success
+        flag for each requested file."""
     print(f"Downloading {len(ids_to_download)} shards using {args.num_workers} workers...")
     print(f"Target directory: {DATA_DIR}")
     print()

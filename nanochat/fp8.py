@@ -89,17 +89,17 @@ def _to_fp8(x, fp8_dtype):
     Returns (fp8_data, inverse_scale) for use with torch._scaled_mm.
     """
     fp8_max = torch.finfo(fp8_dtype).max
-    # [Codex] One reduction sets the scale for all elements. It costs a read of the tensor and a
-    #         single outlier can leave fewer representable levels for small values.
+    """[Codex] One reduction sets the scale for all elements. It costs a read of the tensor and a
+        single outlier can leave fewer representable levels for small values."""
     amax = x.float().abs().max()
     # Scale maps [0, amax] -> [0, fp8_max]. Use float64 for the division to
     # ensure consistent numerics between torch.compile and eager mode.
     # (torchao does the same upcast — without it, compile/eager can diverge)
     scale = fp8_max / amax.double().clamp(min=EPS)
     scale = scale.float()
-    # [Codex] Clamp before casting to keep rounding near the endpoints from producing an
-    #         out-of-range FP8 result. The extra conversions cost bandwidth, especially on small
-    #         layers.
+    """[Codex] Clamp before casting to keep rounding near the endpoints from producing an
+        out-of-range FP8 result. The extra conversions cost bandwidth, especially on small
+        layers."""
     x_scaled = x.float() * scale
     x_clamped = x_scaled.clamp(-fp8_max, fp8_max)
     x_fp8 = x_clamped.to(fp8_dtype)
@@ -136,8 +136,8 @@ class _Float8Matmul(torch.autograd.Function):
         # Quantize both operands to e4m3 (higher precision format)
         input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
         weight_fp8, weight_inv = _to_fp8(weight, torch.float8_e4m3fn)
-        # [Codex] Backward will need both operands again. Saving their quantized forms and scales
-        #         avoids paying for two more range scans and conversions.
+        """[Codex] Backward will need both operands again. Saving their quantized forms and scales
+            avoids paying for two more range scans and conversions."""
         ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
 
         # output = input @ weight.T
@@ -159,9 +159,9 @@ class _Float8Matmul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # [Codex] For Y = X @ W.T, each gradient at Y affects both the previous layer's activation
-        #         X and the trainable W. The two products below reuse one quantized output
-        #         gradient.
+        """[Codex] For Y = X @ W.T, each gradient at Y affects both the previous layer's activation
+            X and the trainable W. The two products below reuse one quantized output
+            gradient."""
         in_fp8, in_inv, w_fp8, w_inv = ctx.saved_tensors
 
         # === GEMM 1: grad_input = grad_output @ weight ===
@@ -196,9 +196,9 @@ class _Float8Matmul(torch.autograd.Function):
             use_fast_accum=False,
         )
 
-        # [Codex] Return derivatives in forward argument order. PyTorch can now route the
-        #         activation gradient upstream and accumulate the weight gradient for the
-        #         optimizer.
+        """[Codex] Return derivatives in forward argument order.
+            PyTorch can now route the activation gradient upstream and accumulate the weight
+            gradient for the optimizer."""
         return grad_input, grad_weight
 
 
@@ -213,8 +213,8 @@ class Float8Linear(nn.Linear):
         # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
         # reduced precision input, and we no longer rely on autocast to do this.
         input = input.to(COMPUTE_DTYPE)
-        # [Codex] Combine batch and time into one large row dimension so a single 2D kernel handles
-        #         all tokens. Restore the original leading axes before the residual addition.
+        """[Codex] Combine batch and time into one large row dimension so a single 2D kernel handles
+            all tokens. Restore the original leading axes before the residual addition."""
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
         output = _Float8Matmul.apply(input_2d, self.weight)
@@ -233,9 +233,9 @@ class Float8Linear(nn.Linear):
         """
         with torch.device("meta"):
             new_mod = cls(mod.in_features, mod.out_features, bias=False)
-        # [Codex] Reattach the original Parameter objects. This preserves the optimizer's
-        #         references and leaves full-precision checkpoint storage independent of the
-        #         temporary FP8 representation.
+        """[Codex] Reattach the original Parameter objects.
+            This preserves the optimizer's references and leaves full-precision checkpoint
+            storage independent of the temporary FP8 representation."""
         new_mod.weight = mod.weight
         new_mod.bias = mod.bias
         return new_mod
@@ -268,8 +268,8 @@ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
             are converted. Common use: skip layers with dims not divisible by 16
             (hardware requirement for FP8 matmuls on H100).
     """
-    # [Codex] Visit nested blocks once before training. The trainer can filter out small layers
-    #         where quantization and rearranging memory could outweigh the faster matrix multiply.
+    """[Codex] Visit nested blocks once before training. The trainer can filter out small layers
+        where quantization and rearranging memory could outweigh the faster matrix multiply."""
     def _convert(mod, prefix=""):
         for name, child in mod.named_children():
             fqn = f"{prefix}.{name}" if prefix else name

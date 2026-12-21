@@ -26,7 +26,9 @@ You need Python functions, classes, loops and basic arrays. A **tensor** is a mu
 
 For the shortest working route, do sections 1, 2, 7 and 8. Section 9 is optional. All commands start in the repository root. The line numbers below refer to the annotated files in this checkout. The model computations match [upstream revision 92d63d4](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd). The three Python files in this folder are teaching examples. Keep them with this checkout. Source links are relative to it. In the editor, use **⌘P** and enter a location such as `nanochat/gpt.py:198` if a link opens at the top of a file.
 
-**Reading the comments.** Look for `# [Codex]` in the source files, shell scripts, notebook cells and examples below. It marks a teaching note added or rewritten by Codex for this tutorial. Indented comment lines continue the same note. Search for `[Codex]` as plain text with **⇧⌘F** to find them across the project. The [conversation](conversation.md) records how the guide was made.
+**Folding the notes.** Search for `[Codex]` with **⇧⌘F** to find the teaching notes. In VS Code or Cursor, hover over the gutter beside the opening `"""[Codex]` or `# region [Codex]` and click the folding arrow. Click again to expand. Single-line notes keep the `# [Codex]` marker.
+
+In Python, triple quotes create a string. At the start of a function, class or module it can serve as a docstring. Elsewhere these notes are standalone strings whose values the program discards. Shell scripts use `# region` and `# endregion` so the shell treats the entire note as comments. The [conversation](conversation.md) records how the guide was made.
 
 ## 1. Set up macOS
 
@@ -37,11 +39,12 @@ Open Terminal. In an interactive **zsh** session, first run `setopt interactivec
 If you already have this checkout under `~/AI/nanochat`, use the command below. Otherwise type `cd `, drag the folder containing `pyproject.toml` from Finder into Terminal and press Return. Check the files before continuing.
 
 ```bash
-# [Codex] Work from the project root so Python can import the local modules. Check the
-#         files before installing anything.
+# region [Codex] Work from the project root so Python can import the local modules.
+# Check the files before installing anything.
+# endregion
 cd "$HOME/AI/nanochat"
 pwd
-ls pyproject.toml uv.lock nanochat/gpt.py tutorial/trace.py
+ls pyproject.toml uv.lock nanochat/gpt.py tutorial_oa/trace.py
 # [Codex] Apple silicon uses arm64. The locked PyTorch wheel needs this architecture.
 uname -m
 ```
@@ -60,20 +63,23 @@ export PATH="$HOME/.local/bin:$PATH"
 From the root, create the local environment and check it.
 
 ```bash
-# [Codex] Use the project’s Python version. The locked sync reuses cached packages and
-#         creates .venv with a Mac-compatible PyTorch build.
+# region [Codex] Use the project’s Python version.
+# The locked sync reuses cached packages and creates .venv with a Mac-compatible PyTorch
+# build.
+# endregion
 uv --version
 uv python install 3.10
 uv sync --locked --extra cpu
 # [Codex] Activate that interpreter for the remaining commands in this terminal.
 source .venv/bin/activate
-# [Codex] Run a short Python probe. Importing GPT catches missing dependencies before a
-#         training run.
+# region [Codex] Run a short Python probe.
+# Importing GPT catches missing dependencies before a training run.
+# endregion
 python - <<'PY'
 import platform, sys, torch
 from nanochat.gpt import GPT
-# [Codex] Check the actual interpreter and hardware. The MPS flag reports whether
-#         PyTorch can use the Apple GPU.
+"""[Codex] Check the actual interpreter and hardware.
+    The MPS flag reports whether PyTorch can use the Apple GPU."""
 print(sys.executable)
 print(platform.machine(), sys.version.split()[0], torch.__version__)
 print("Apple GPU available", torch.backends.mps.is_available())
@@ -98,16 +104,17 @@ Choose either editor. Both can use the same `.venv` and the same terminal comman
 
 1. [Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build). Use the [desktop app](https://grok.com/help/getting-started/install), sign in if prompted and open the project folder in the **editor**. An existing installation may still say Cursor.
 2. Press **⇧⌘X**. Install or enable Python language support and a Python debugger with `debugpy` support. Check the publisher and description in this editor’s [extension registry](https://grok.com/help/customization/extensions). Available extension names can differ from VS Code.
-3. In **⇧⌘P**, run **Python: Select Interpreter** and choose the same `.venv/bin/python`. If the command is absent, open `tutorial/trace.py` to activate the Python extension and reload the window. Section 2 also gives a terminal debugger that works without an editor extension.
+3. In **⇧⌘P**, run **Python: Select Interpreter** and choose the same `.venv/bin/python`. If the command is absent, open `tutorial_oa/trace.py` to activate the Python extension and reload the window. Section 2 also gives a terminal debugger that works without an editor extension.
 
 **Check either editor.** Choose **Terminal → New Terminal**. If the shell did not activate the environment, use `source .venv/bin/activate`. Run `python -c 'import sys, nanochat.gpt; print(sys.executable)'` and compare with Terminal. The selected debugger interpreter and a previously opened shell can differ. Use `python -m ...` from the root so Python can resolve both `nanochat` and `scripts`.
 
 ## 2. Run the five-token lab
 
 ```bash
-# [Codex] Train on two four-token rows in memory. Tiny inputs let us inspect every
-#         attention weight without downloading data.
-python -m tutorial.trace
+# region [Codex] Train on two four-token rows in memory.
+# Tiny inputs let us inspect every attention weight without downloading data.
+# endregion
+python -m tutorial_oa.trace
 ```
 
 [`trace.py`](trace.py) uses NanoChat’s actual `GPT`, `Block`, attention, optimizer and cache. Its entire vocabulary is `["red", "blue", "dot", "is", "."]`. It runs 40 CPU updates in memory. It needs no dataset, API key or checkpoint. It deliberately repeats the same two examples to make the effect of learning visible.
@@ -130,7 +137,7 @@ Two clues matter. The model gives different answers at the same word, and `c_q` 
 
 ### Step through the code
 
-For a repeatable [debug launch](https://code.visualstudio.com/docs/python/debugging), create `.vscode/launch.json` at the root with the following content. If it already exists, add just the inner launch object to its `configurations` list. The `module` field runs the equivalent of `python -m tutorial.trace`. `cwd` makes imports resolve from the repository root. `justMyCode` keeps individual steps in project code. The integrated terminal shows the lab output. Keep this JSON free of comments.
+For a repeatable [debug launch](https://code.visualstudio.com/docs/python/debugging), create `.vscode/launch.json` at the root with the following content. If it already exists, add just the inner launch object to its `configurations` list. The `module` field runs the equivalent of `python -m tutorial_oa.trace`. `cwd` makes imports resolve from the repository root. `justMyCode` keeps individual steps in project code. The integrated terminal shows the lab output. Keep this JSON free of comments.
 
 ```json
 {
@@ -140,7 +147,7 @@ For a repeatable [debug launch](https://code.visualstudio.com/docs/python/debugg
       "name": "Trace one NanoChat block",
       "type": "debugpy",
       "request": "launch",
-      "module": "tutorial.trace",
+      "module": "tutorial_oa.trace",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
       "justMyCode": true
@@ -153,17 +160,17 @@ Click the gutter next to one of these lines, select **Trace one NanoChat block**
 
 | Where to pause | Evaluate in the Debug Console | What it tells you |
 |---|---|---|
-| [`tutorial/trace.py:142`](trace.py#L142) | `x[0].tolist(), y[0].tolist()` | How targets shift by one place |
+| [`tutorial_oa/trace.py:142`](trace.py#L142) | `x[0].tolist(), y[0].tolist()` | How targets shift by one place |
 | [`nanochat/gpt.py:572`](../nanochat/gpt.py#L572) | `idx.shape, x.shape` | Each ID has become a 32-component vector |
 | [`nanochat/gpt.py:140`](../nanochat/gpt.py#L140) | `self.layer_idx, q.shape, k.shape, v.shape` | The head axis is separate from the feature axis |
-| [`tutorial/trace.py:149`](trace.py#L149) | `step, attn.c_q.weight.grad.norm().item()` | Gradient before the optimizer changes a weight |
-| [`tutorial/trace.py:58`](trace.py#L58) | `weights[0, 0, 2].tolist()` | One query’s distribution after training |
-| [`tutorial/trace.py:107`](trace.py#L107) | `cache.get_pos(), decoded.shape` | Three cached positions, one fresh prediction |
+| [`tutorial_oa/trace.py:149`](trace.py#L149) | `step, attn.c_q.weight.grad.norm().item()` | Gradient before the optimizer changes a weight |
+| [`tutorial_oa/trace.py:58`](trace.py#L58) | `weights[0, 0, 2].tolist()` | One query’s distribution after training |
+| [`tutorial_oa/trace.py:107`](trace.py#L107) | `cache.get_pos(), decoded.shape` | Three cached positions, one fresh prediction |
 
-For the terminal equivalent, run `python -m pdb -m tutorial.trace`. At the `(Pdb)` prompt, enter these lines one at a time. `b` sets the breakpoint, `c` continues to the next stop, `p` prints the current step and gradient norm, and `q` quits. Stopping twice lets you compare the gradients before the first and second updates.
+For the terminal equivalent, run `python -m pdb -m tutorial_oa.trace`. At the `(Pdb)` prompt, enter these lines one at a time. `b` sets the breakpoint, `c` continues to the next stop, `p` prints the current step and gradient norm, and `q` quits. Stopping twice lets you compare the gradients before the first and second updates.
 
 ```text
-b tutorial/trace.py:149
+b tutorial_oa/trace.py:149
 c
 p step, attn.c_q.weight.grad.norm().item()
 c
@@ -252,11 +259,11 @@ The questions are an interpretation. The code learns three matrices through pred
 [`CausalSelfAttention.forward`, lines 105–135](../nanochat/gpt.py#L105-L135) receives normalized features. Here are its three projections.
 
 ```python
-# [Codex] Each matrix maps the same token features to a different role. A view splits
-#         channels into heads without copying the projection.
+"""[Codex] Each matrix maps the same token features to a different role.
+    A view splits channels into heads without copying the projection."""
 q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-# [Codex] Each key can match a query. Fewer KV heads let groups of query heads reuse
-#         stored keys and values.
+"""[Codex] Each key can match a query.
+    Fewer KV heads let groups of query heads reuse stored keys and values."""
 k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
 # [Codex] The value carries the features that the attention weights will mix.
 v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
@@ -300,17 +307,17 @@ query  0  red     ✓    ·    ·    ·
 In [`trace.py:46–62`](trace.py#L46-L62), `Q`, `K` and `V` have shape `[B,H,T,D]`. PyTorch applies `@` to the final two dimensions independently for every example and head.
 
 ```python
-# [Codex] Compute all query/key similarities. Scaling by the square root of head width
-#         limits score growth. The explicit score table needs B × H × T² elements.
+"""[Codex] Compute all query/key similarities. Scaling by the square root of head width
+    limits score growth. The explicit score table needs B × H × T² elements."""
 scores = (Q @ K.transpose(-1, -2)) / math.sqrt(D)
-# [Codex] Broadcast one triangular mask across examples and heads. Every column after
-#         the query is forbidden.
+"""[Codex] Broadcast one triangular mask across examples and heads.
+    Every column after the query is forbidden."""
 future = torch.ones(T, T, dtype=torch.bool).triu(diagonal=1)
-# [Codex] Negative infinity gives forbidden entries zero probability. Each row sums to
-#         one over visible source positions.
+"""[Codex] Negative infinity gives forbidden entries zero probability.
+    Each row sums to one over visible source positions."""
 weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1)
-# [Codex] Each query receives a weighted sum of values, producing one D-component
-#         message per head.
+"""[Codex] Each query receives a weighted sum of values, producing one D-component
+    message per head."""
 messages = weights @ V
 ```
 
@@ -343,11 +350,11 @@ The lab also replaces the future word with a period and compares every earlier l
 Open [`Block.forward` in gpt.py:193–203](../nanochat/gpt.py#L193-L203). These two lines are the center of the architecture.
 
 ```python
-# [Codex] Normalize just the attention input. The addition preserves a direct path for
-#         the old features and their gradients.
+"""[Codex] Normalize just the attention input.
+    The addition preserves a direct path for the old features and their gradients."""
 x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-# [Codex] Read the updated state. The same MLP runs independently at every position, so
-#         its work grows linearly with sequence length.
+"""[Codex] Read the updated state. The same MLP runs independently at every position, so
+    its work grows linearly with sequence length."""
 x = x + self.mlp(norm(x))
 ```
 
@@ -379,17 +386,18 @@ The small `ε` prevents division by zero. For `[3,4]` the RMS is about 3.536, so
 At the block input, the last axis spans `C` features for **one token**. In QK normalization, it spans `D` features for **one head of one token**. Neither operation averages over other positions or other sentences. You can check the first case directly.
 
 ```bash
-# [Codex] Run a two-row experiment on the CPU. No model weights or data files are
-#         needed.
+# region [Codex] Run a two-row experiment on the CPU.
+# No model weights or data files are needed.
+# endregion
 python - <<'PY'
 import torch
 from nanochat.gpt import norm
-# [Codex] The second vector is ten times the first. RMSNorm divides each by its own
-#         root mean square, preserving the direction.
+"""[Codex] The second vector is ten times the first.
+    RMSNorm divides each by its own root mean square, preserving the direction."""
 x = torch.tensor([[3., 4.], [30., 40.]])
 print(norm(x))
-# [Codex] Average squared components along the feature axis. Expect both results to be
-#         near one, up to epsilon and rounding.
+"""[Codex] Average squared components along the feature axis.
+    Expect both results to be near one, up to epsilon and rounding."""
 print(norm(x).square().mean(dim=-1))
 PY
 ```
@@ -421,8 +429,8 @@ Read [`init_weights`](../nanochat/gpt.py#L276-L320) for the starting values. For
 After the final normalization, [`lm_head` and the loss code](../nanochat/gpt.py#L620-L638) give each candidate token a score. NanoChat crops vocabulary padding and applies `15 * tanh(score / 15)` to smoothly limit extreme logits. There are two ways to call the same model.
 
 ```python
-# [Codex] These are alternative calls. Running both performs the forward pass twice.
-#         During training the loss call alone is enough.
+"""[Codex] These are alternative calls.
+    Running both performs the forward pass twice. During training the loss call alone is enough."""
 logits = model(x)       # [Codex] [B,T,Vocab] for inspection or generation
 loss = model(x, y)      # [Codex] one scalar with the default mean reduction
 ```
@@ -477,26 +485,31 @@ The first lab made the answer easy to inspect. Now use the repository’s data l
 In **each new terminal** start at the repository root. These settings keep the teaching tokenizer and weights separate from the normal `~/.cache/nanochat` directory used by [`get_base_dir`](../nanochat/common.py#L75-L86).
 
 ```bash
-# [Codex] Use the project interpreter and a lab-only directory so the tokenizer and
-#         checkpoints stay together.
+# region [Codex]
+# Use the project interpreter and a lab-only directory so the tokenizer and
+# checkpoints stay together.
+# endregion
 source .venv/bin/activate
 export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat-transformer-lab"
-# [Codex] Float32 uses four bytes per number. Eager CPU execution avoids compilation
-#         overhead and keeps Python breakpoints easy to follow.
+# region [Codex] Float32 uses four bytes per number.
+# Eager CPU execution avoids compilation overhead and keeps Python breakpoints easy to follow.
+# endregion
 export NANOCHAT_DTYPE=float32
 export DEVICE=cpu
 export TORCH_COMPILE_DISABLE=1
-# [Codex] Create the cache if absent. Existing experiments in this folder remain in
-#         place.
+# region [Codex] Create the cache if absent.
+# Existing experiments in this folder remain in place.
+# endregion
 mkdir -p "$NANOCHAT_BASE_DIR"
 ```
 
 CPU is a good first run. Disabling `torch.compile` keeps it easy to debug. **For Apple GPU training**, if the section 1 probe returned `True`, also run the following two lines in that terminal before starting the trainer.
 
 ```bash
-# [Codex] Select the Apple GPU for commands that use $DEVICE. Restore compilation for
-#         the optimizer. The first update may take longer while PyTorch prepares
-#         kernels.
+# region [Codex] Select the Apple GPU for commands that use $DEVICE.
+# Restore compilation for the optimizer. The first update may take longer while PyTorch
+# prepares kernels.
+# endregion
 export DEVICE=mps
 unset TORCH_COMPILE_DISABLE
 ```
@@ -508,8 +521,10 @@ Leave compilation enabled on MPS. In this checkout with PyTorch 2.9.1, disabling
 **Optional shortcut for an existing NanoChat installation.** If you already have both shards in the default cache, copy them first. Otherwise skip this block.
 
 ```bash
-# [Codex] Reuse a local training shard and the reserved validation shard to save
-#         network time. The -n flag on cp keeps existing destination files.
+# region [Codex]
+# Reuse a local training shard and the reserved validation shard to save
+# network time. The -n flag on cp keeps existing destination files.
+# endregion
 mkdir -p "$NANOCHAT_BASE_DIR/base_data_climbmix"
 cp -n "$HOME/.cache/nanochat/base_data_climbmix/"shard_{00000,06542}.parquet \
   "$NANOCHAT_BASE_DIR/base_data_climbmix/"
@@ -518,8 +533,9 @@ cp -n "$HOME/.cache/nanochat/base_data_climbmix/"shard_{00000,06542}.parquet \
 Run the downloader in either case. It skips existing files.
 
 ```bash
-# [Codex] Fetch one training shard plus validation. Cached files let later runs skip
-#         the same downloads.
+# region [Codex] Fetch one training shard plus validation.
+# Cached files let later runs skip the same downloads.
+# endregion
 python -m nanochat.dataset -n 1
 # [Codex] Inspect file sizes before starting the tokenizer.
 ls -lh "$NANOCHAT_BASE_DIR/base_data_climbmix"
@@ -530,11 +546,14 @@ Check for **both** `shard_00000.parquet` and `shard_06542.parquet` and a `2/2` r
 ### Learn a vocabulary
 
 ```bash
-# [Codex] Cap the training text to keep the BPE exercise small. A 4,096-entry
-#         vocabulary also bounds the width of the model’s output layer.
+# region [Codex] Cap the training text to keep the BPE exercise small.
+# A 4,096-entry vocabulary also bounds the width of the model’s output layer.
+# endregion
 python -m scripts.tok_train --max-chars=5000000 --vocab-size=4096
-# [Codex] Confirm that the tokenizer and token-size data were written under the lab
-#         directory.
+# region [Codex]
+# Confirm that the tokenizer and token-size data were written under the lab
+# directory.
+# endregion
 ls "$NANOCHAT_BASE_DIR/tokenizer"
 ```
 
@@ -550,18 +569,18 @@ python - <<'PY'
 import torch
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.tokenizer import get_tokenizer
-# [Codex] Load the lab vocabulary and request two rows. The first next() triggers
-#         reading, tokenizing and packing the source documents.
+"""[Codex] Load the lab vocabulary and request two rows.
+    The first next() triggers reading, tokenizing and packing the source documents."""
 tok = get_tokenizer()
 loader = tokenizing_distributed_data_loader_bos_bestfit(tok, 2, 128, "train", device="cpu")
 x, y = next(loader)
-# [Codex] Check that each input has a target. A one-position shift teaches the model to
-#         predict the following token.
+"""[Codex] Check that each input has a target.
+    A one-position shift teaches the model to predict the following token."""
 print(x.shape, y.shape)
 print("First input ID is BOS", x[0, 0].item() == tok.get_bos_token_id())
 print("Shift verified", torch.equal(x[:, 1:], y[:, :-1]))
-# [Codex] Decode just a few IDs for inspection. Per-token Python calls are slow for a
-#         whole corpus.
+"""[Codex] Decode just a few IDs for inspection.
+    Per-token Python calls are slow for a whole corpus."""
 print("First few input pieces", [tok.decode([i]) for i in x[0, :8].tolist()])
 PY
 ```
@@ -571,11 +590,14 @@ PY
 Use the following command as a unit. Repeating it with the same directory, tag and step replaces the lab checkpoint. If you want to preserve both device runs, use a separate lab directory for each.
 
 ```bash
-# [Codex] Use two 64-wide heads in each of two layers. Full attention is inexpensive at
-#         128 positions. Two rows give 256 targets per step, so one microbatch fills an
-#         update.
-# [Codex] Stop after 20 updates. Small validation runs track progress while skipping
-#         the more expensive CORE benchmark and periodic text generation.
+# region [Codex] Use two 64-wide heads in each of two layers.
+# Full attention is inexpensive at 128 positions. Two rows give 256 targets per step, so one
+# microbatch fills an update.
+# endregion
+# region [Codex] Stop after 20 updates.
+# Small validation runs track progress while skipping the more expensive CORE benchmark and
+# periodic text generation.
+# endregion
 python -m scripts.base_train \
   --device-type="$DEVICE" --run=dummy --model-tag=mac2 \
   --depth=2 --aspect-ratio=64 --head-dim=64 --window-pattern=L \
@@ -607,8 +629,9 @@ The printed training loss is smoothed and uses natural logarithms per token. [Va
 [The training loop](../scripts/base_train.py#L468-L492) numbers updates from zero. A final training line at `00019/00020` followed by validation and saving at 20 is correct. [`save_checkpoint`](../nanochat/checkpoint_manager.py#L41-L63) writes three files.
 
 ```bash
-# [Codex] Check the saved step numbers and sizes. Inference needs the model and
-#         metadata. Optimizer state is used when resuming training.
+# region [Codex] Check the saved step numbers and sizes.
+# Inference needs the model and metadata. Optimizer state is used when resuming training.
+# endregion
 ls -lh "$NANOCHAT_BASE_DIR/base_checkpoints/mac2"
 ```
 
@@ -625,12 +648,14 @@ For deeper experiments, first change one variable. For example, use `--total-bat
 Keep the terminal settings from section 7. Our [`complete.py`](complete.py) loads exactly the `mac2` base checkpoint at step 20. It shows the prompt tokenization, the five most likely next pieces and a continuation of at most 24 new tokens.
 
 ```bash
-# [Codex] Inspect the top five probabilities, then choose the largest logit at each
-#         step. The engine caches earlier keys and values.
-python -m tutorial.complete "The sky is" --device-type="$DEVICE"
-# [Codex] Reload the same checkpoint and sample with a fixed seed. Temperature changes
-#         the sampling distribution without changing the weights.
-python -m tutorial.complete "The sky is" --device-type="$DEVICE" --temperature=0.8
+# region [Codex] Inspect the top five probabilities, then choose the largest logit at each step.
+# The engine caches earlier keys and values.
+# endregion
+python -m tutorial_oa.complete "The sky is" --device-type="$DEVICE"
+# region [Codex] Reload the same checkpoint and sample with a fixed seed.
+# Temperature changes the sampling distribution without changing the weights.
+# endregion
+python -m tutorial_oa.complete "The sky is" --device-type="$DEVICE" --temperature=0.8
 ```
 
 The CPU run began like this.
@@ -652,8 +677,9 @@ The three words became four text pieces plus BOS. The leading spaces belong to t
 To run the repository’s [built-in sampling and evaluation](../scripts/base_eval.py#L183-L241) with its own prompts, use the following. It also samples from BOS alone and prints training and validation bits per byte. Selecting the modes explicitly avoids the larger CORE evaluation.
 
 ```bash
-# [Codex] Evaluate the saved weights on a small text budget and generate samples.
-#         Skipping CORE avoids downloading the downstream benchmark suite.
+# region [Codex] Evaluate the saved weights on a small text budget and generate samples.
+# Skipping CORE avoids downloading the downstream benchmark suite.
+# endregion
 python -m scripts.base_eval --device-type="$DEVICE" --model-tag=mac2 --step=20 \
   --eval=bpb,sample --device-batch-size=2 --split-tokens=1024
 ```
@@ -687,7 +713,7 @@ The `mac2` base model learned to continue text. Chat introduces a sequence forma
 
 ### Inspect an example before training
 
-[`tutorial/fit_chat.py`](fit_chat.py) loads `mac2` at step 20 on CPU. It creates two examples, one for red and one for blue. [`render_conversation`](../nanochat/tokenizer.py#L153-L246) encodes the messages and produces a flag for each token. Consider a simplified case in which `red` is a single token.
+[`tutorial_oa/fit_chat.py`](fit_chat.py) loads `mac2` at step 20 on CPU. It creates two examples, one for red and one for blue. [`render_conversation`](../nanochat/tokenizer.py#L153-L246) encodes the messages and produces a flag for each token. Consider a simplified case in which `red` is a single token.
 
 ```text
 piece     BOS  user_start  question…  user_end  assistant_start  red  assistant_end
@@ -697,12 +723,12 @@ flag       0       0          0          0            0           1         1
 In [`make_example`](fit_chat.py#L12-L31) the input ends one token early, while the targets **and their flags** start one token late.
 
 ```python
-# [Codex] Drop the last input and first target so input position t predicts token t+1.
-#         The outer list creates one batch row.
+"""[Codex] Drop the last input and first target so input position t predicts token t+1.
+    The outer list creates one batch row."""
 x = torch.tensor([ids[:-1]])
 y = torch.tensor([ids[1:]])
-# [Codex] Shift the supervision flags with the labels. Ignored targets still occupy
-#         context and incur computation, but add no direct loss.
+"""[Codex] Shift the supervision flags with the labels.
+    Ignored targets still occupy context and incur computation, but add no direct loss."""
 y[torch.tensor([mask[1:]]) == 0] = -1
 ```
 
@@ -718,11 +744,13 @@ At `assistant_start`, the target is `red`. At `red`, the target is `assistant_en
 With the section 7 environment still active, run the following. The teaching script uses CPU even if you pretrained on MPS. It averages two per-conversation losses, updates all weights with PyTorch AdamW for 40 steps and saves a small inference checkpoint under `chatsft_checkpoints/dots`. Running it again replaces those two output files. The `mac2` base checkpoint stays intact.
 
 ```bash
-# [Codex] Train only on two conversations for 40 CPU updates. The dots checkpoint keeps
-#         these weights separate from the base model.
-python -m tutorial.fit_chat
-# [Codex] Use greedy decoding to make the two checks repeatable. Each new CLI process
-#         pays the cost of loading the checkpoint.
+# region [Codex] Train only on two conversations for 40 CPU updates.
+# The dots checkpoint keeps these weights separate from the base model.
+# endregion
+python -m tutorial_oa.fit_chat
+# region [Codex] Use greedy decoding to make the two checks repeatable.
+# Each new CLI process pays the cost of loading the checkpoint.
+# endregion
 python -m scripts.chat_cli --source=sft --model-tag=dots --step=40 \
   --device-type=cpu --temperature=0 --prompt="What color is the red dot?"
 # [Codex] Change only the color in the prompt and check that the reply changes with it.
@@ -740,8 +768,9 @@ Assistant: blue<|assistant_end|>
 [`chat_cli.py:82–114`](../scripts/chat_cli.py#L82-L114) wraps user text in the chat markers, appends the assistant start marker and streams IDs until completion. The end marker may be printed. To type your own messages, omit `--prompt`.
 
 ```bash
-# [Codex] Keep one process open for several turns to avoid repeated checkpoint loads.
-#         Longer histories leave less room for new tokens.
+# region [Codex] Keep one process open for several turns to avoid repeated checkpoint loads.
+# Longer histories leave less room for new tokens.
+# endregion
 python -m scripts.chat_cli --source=sft --model-tag=dots --step=40 \
   --device-type=cpu --temperature=0
 ```
@@ -776,7 +805,7 @@ That trainer loads the larger datasets and packs complete conversations. The 128
 
 | Symptom | What to check |
 |---|---|
-| `No module named nanochat` or `tutorial` | Open the directory containing `pyproject.toml` and `tutorial/`. Check `pwd` and `which python`. Run `python -m tutorial.trace` from that directory. |
+| `No module named nanochat` or `tutorial_oa` | Open the directory containing `pyproject.toml` and `tutorial_oa/`. Check `pwd` and `which python`. Run `python -m tutorial_oa.trace` from that directory. |
 | Editor imports are underlined but Terminal works | Compare the editor’s Python path with `python -c 'import sys; print(sys.executable)'`. Reselect `.venv/bin/python` and open a fresh terminal. |
 | A wheel cannot be installed | Check `uname -m` and Python architecture. Use native ARM64, Python 3.10, `uv sync --locked --extra cpu` and this checkout’s lockfile. |
 | MPS unavailable, compilation error or device mismatch | Return to `export DEVICE=cpu` and `export TORCH_COMPILE_DISABLE=1` in the same shell. Rerun the training command. |

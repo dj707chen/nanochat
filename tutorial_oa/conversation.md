@@ -137,3 +137,23 @@ Saved the [conversation](conversation.md) and [interactive attention example](on
 Every teaching comment I added or rewrote starts with **`# [Codex]`**. Indented lines continue the same note. The annotations cover 38 Python files, four shell scripts, two notebooks, and the [tutorial examples](README.md). I updated the source links and debugger breakpoints and verified that the executable code is unchanged.
 
 Training and inference worked on both CPU and Apple GPU. The CPU chat exercise reproduced both replies. **38 tests passed**. Fourteen required CUDA or FlashAttention 3. I excluded five destructive-operation probes and one test for a memory limit the runner skips on macOS.
+
+## 5. Folding the teaching notes
+
+### User
+
+for multiple line comments, use doc comment """, so it can be collapsed
+
+### Assistant
+
+I’ll convert my multiline Python notes to foldable `"""` blocks and check that they don’t replace existing docstrings or change execution. For shell scripts, I’ll use foldable comment regions so the commands stay valid.
+
+The current branch renamed the tutorial folder to `tutorial_oa`, but the guide still uses `tutorial` in its commands. I’ll fix those references and keep the Python source line numbers stable so the existing debugger breakpoints still work. Both installed editors support `# region` folding in shell scripts.
+
+All 493 multiline teaching notes in the Python files now use triple quotes. I also converted the notebook cells and Python examples. The debugger still stops at line 149, and the 38 tests that ran passed. I’m checking the fold boundaries and the Mac training runs.
+
+Converted all multiline `[Codex]` notes in Python files, notebooks, and tutorial examples to foldable `"""` blocks. Shell scripts use `# region` and `# endregion`. Single-line notes stayed unchanged.
+
+I updated the [tutorial](README.md) for the renamed `tutorial_oa` folder and verified all 69 source links. Python line numbers stayed the same.
+
+CPU and Apple GPU training and inference passed. The test run had 38 passes, 14 hardware skips, and six exclusions for destructive-operation probes and the unsupported macOS memory limit.

@@ -25,9 +25,9 @@ from nanochat.optim import MuonAdamW
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
 
-# [Codex] The trainer overrides these defaults. With width C and H query heads, each head works on
-#         D = C/H channels. Depth repeats the block, while sequence_len sets the training context
-#         and the basis for the attention windows.
+"""[Codex] The trainer overrides these defaults.
+    With width C and H query heads, each head works on D = C/H channels. Depth repeats the block,
+    while sequence_len sets the training context and the basis for the attention windows."""
 @dataclass
 class GPTConfig:
     sequence_len: int = 2048
@@ -42,9 +42,9 @@ class GPTConfig:
     window_pattern: str = "SSSL"
 
 
-# [Codex] Divide each vector by sqrt(mean(x**2) + epsilon). Reducing only the last axis keeps
-#         examples and positions independent. That axis spans C features in the residual stream or
-#         D in a head. No learned scale or bias is needed here.
+"""[Codex] Divide each vector by sqrt(mean(x**2) + epsilon).
+    Reducing only the last axis keeps examples and positions independent. That axis spans C
+    features in the residual stream or D in a head. No learned scale or bias is needed here."""
 def norm(x):
     return F.rms_norm(x, (x.size(-1),))  # [Codex] The result keeps the input shape.
 
@@ -53,26 +53,26 @@ class Linear(nn.Linear):
     Replaces autocast: master weights stay fp32 for optimizer precision,
     but matmuls run in the activation dtype (typically bf16 from embeddings)."""
     def forward(self, x):
-        # [Codex] A matching dtype makes to() a no-op. Otherwise this cast lets a lower-precision
-        #         matrix multiply use the same trainable weight without maintaining a second
-        #         persistent copy.
+        """[Codex] A matching dtype makes to() a no-op.
+            Otherwise this cast lets a lower-precision matrix multiply use the same trainable
+            weight without maintaining a second persistent copy."""
         return F.linear(x, self.weight.to(dtype=x.dtype))
 
 
 def has_ve(layer_idx, n_layer):
     """Returns True if GPT layer should have Value Embedding (alternating, last layer always included)."""
-    # [Codex] Count backward from the final block. Each selected layer needs a separate
-    #         vocabulary-sized lookup table, so alternating layers trades extra token information
-    #         for parameter memory.
+    """[Codex] Count backward from the final block.
+        Each selected layer needs a separate vocabulary-sized lookup table, so alternating layers
+        trades extra token information for parameter memory."""
     return layer_idx % 2 == (n_layer - 1) % 2
 
 def apply_rotary_emb(x, cos, sin):
     # note: this rotates by -theta, the transpose of the textbook convention. Functionally
     # equivalent (only the relative q/k rotation matters), kept for checkpoint compatibility.
     assert x.ndim == 4  # multihead attention
-    # [Codex] Pair channel i with i + D/2. The same two sine/cosine arrays broadcast over every
-    #         batch element and head. Q and K rotate by their own positions, so their dot product
-    #         depends on the angle difference between those positions.
+    """[Codex] Pair channel i with i + D/2. The same two sine/cosine arrays broadcast over every
+        batch element and head. Q and K rotate by their own positions, so their dot product
+        depends on the angle difference between those positions."""
     d = x.shape[3] // 2
     x1, x2 = x[..., :d], x[..., d:] # split up last dim into two halves
     y1 = x1 * cos + x2 * sin # rotate pairs of dims
@@ -87,65 +87,65 @@ class CausalSelfAttention(nn.Module):
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
         self.head_dim = self.n_embd // self.n_head
-        # [Codex] Grouped-query attention shares one K/V head across an integer number of queries.
-        #         Fewer K/V heads shrink the two projections and the cache in proportion to their
-        #         count. All query heads still compute attention.
+        """[Codex] Grouped-query attention shares one K/V head across an integer number of queries.
+            Fewer K/V heads shrink the two projections and the cache in proportion to their
+            count. All query heads still compute attention."""
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
         self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
         self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
-        # [Codex] Only a small slice of the input predicts one gate per K/V head. This avoids a
-        #         second full-width projection just to control how much token information enters
-        #         the values.
+        """[Codex] Only a small slice of the input predicts one gate per K/V head.
+            This avoids a second full-width projection just to control how much token information
+            enters the values."""
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         B, T, C = x.size()
 
-        # [Codex] Think of a weighted lookup. Query i asks what it needs, key j describes what may
-        #         match, and value j is the message to read. Each projection uses the same weights
-        #         at every position.
-        # [Codex] Project all heads together in one matrix multiply per role. The views split the
-        #         last dimension into [heads, head width] without copying. No positions have mixed
-        #         in these three lines.
+        """[Codex] Think of a weighted lookup.
+            Query i asks what it needs, key j describes what may match, and value j is the
+            message to read. Each projection uses the same weights at every position."""
+        """[Codex] Project all heads together in one matrix multiply per role.
+            The views split the last dimension into [heads, head width] without copying. No
+            positions have mixed in these three lines."""
         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
         k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
         v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
-        # [Codex] On selected layers add a second value path from the original token ID.
-        #         Broadcasting one gate over each head's channels changes what gets read, while the
-        #         Q/K scores in this layer stay the same.
+        """[Codex] On selected layers add a second value path from the original token ID.
+            Broadcasting one gate over each head's channels changes what gets read, while the Q/K
+            scores in this layer stay the same."""
         if ve is not None:
             ve = ve.view(B, T, self.n_kv_head, self.head_dim)
             gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
             v = v + gate.unsqueeze(-1) * ve
 
-        # [Codex] Give the matching vectors relative position information. Keep V in its original
-        #         feature coordinates so values from different positions can be added directly.
+        """[Codex] Give the matching vectors relative position information. Keep V in its original
+            feature coordinates so values from different positions can be added directly."""
         cos, sin = cos_sin
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        # [Codex] Normalize within each head. Scaling both vectors by 1.2 multiplies each
-        #         normalized score by 1.44, sharpening the distribution after the backend divides
-        #         by sqrt(head_dim).
+        """[Codex] Normalize within each head.
+            Scaling both vectors by 1.2 multiplies each normalized score by 1.44, sharpening the
+            distribution after the backend divides by sqrt(head_dim)."""
         q, k = norm(q), norm(k) # QK norm
         q = q * 1.2  # [Codex] The key below gets the same factor.
         k = k * 1.2
 
-        # [Codex] For each query the backend computes softmax(Q @ K.T / sqrt(D) + mask) @ V. The
-        #         mask gives future positions zero weight and can also exclude distant history. See
-        #         tutorial/trace.py for the expanded calculation on a four-token example.
+        """[Codex] For each query the backend computes softmax(Q @ K.T / sqrt(D) + mask) @ V.
+            The mask gives future positions zero weight and can also exclude distant history. See
+            tutorial_oa/trace.py for the expanded calculation on a four-token example."""
         if kv_cache is None:
-            # [Codex] Training and uncached inference process all T queries at once. Full attention
-            #         compares quadratically many pairs, though fused kernels can avoid storing the
-            #         complete score table.
+            """[Codex] Training and uncached inference process all T queries at once.
+                Full attention compares quadratically many pairs, though fused kernels can avoid
+                storing the complete score table."""
             y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
         else:
-            # [Codex] At decode time only the new tokens need projections. Each new query can read
-            #         earlier K/V vectors from this layer's cache, trading persistent memory for
-            #         less repeated arithmetic.
+            """[Codex] At decode time only the new tokens need projections.
+                Each new query can read earlier K/V vectors from this layer's cache, trading
+                persistent memory for less repeated arithmetic."""
             k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
             y = flash_attn.flash_attn_with_kvcache(
                 q, k_cache, v_cache,
@@ -154,14 +154,14 @@ class CausalSelfAttention(nn.Module):
                 causal=True,
                 window_size=window_size,
             )
-            # [Codex] All layers write the same positions. Moving the shared cursor after each
-            #         layer would leave gaps and give the next layer the wrong context.
+            """[Codex] All layers write the same positions. Moving the shared cursor after each
+                layer would leave gaps and give the next layer the wrong context."""
             if self.layer_idx == kv_cache.n_layers - 1:
                 kv_cache.advance(T)
 
-        # [Codex] Restore [B,T,C] so the branch can be added to the residual stream. contiguous()
-        #         copies only when the backend's strides require it. c_proj learns to combine
-        #         messages across heads.
+        """[Codex] Restore [B,T,C] so the branch can be added to the residual stream.
+            contiguous() copies only when the backend's strides require it. c_proj learns to
+            combine messages across heads."""
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -174,10 +174,10 @@ class MLP(nn.Module):
         self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
 
     def forward(self, x):
-        # [Codex] Each position now processes its own features. Expand C to 4C, suppress negative
-        #         responses and square the positive ones, then compress back to C. The two large
-        #         matrix multiplies cost O(B*T*C^2) and the hidden activation holds 4*B*T*C
-        #         numbers.
+        """[Codex] Each position now processes its own features.
+            Expand C to 4C, suppress negative responses and square the positive ones, then
+            compress back to C. The two large matrix multiplies cost O(B*T*C^2) and the hidden
+            activation holds 4*B*T*C numbers."""
         x = self.c_fc(x)
         x = F.relu(x).square()
         x = self.c_proj(x)
@@ -191,14 +191,14 @@ class Block(nn.Module):
         self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
-        # [Codex] Pre-normalization scales the branch input while the shortcut carries x unchanged.
-        #         A zero branch leaves x intact. During backpropagation the addition sends the
-        #         incoming gradient down both paths, including a direct route to the preceding
-        #         layer.
+        """[Codex] Pre-normalization scales the branch input while the shortcut carries x unchanged.
+            A zero branch leaves x intact. During backpropagation the addition sends the
+            incoming gradient down both paths, including a direct route to the preceding
+            layer."""
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-        # [Codex] Normalize the updated stream so the MLP can react to information just retrieved
-        #         by attention. Both branches return [B,T,C], allowing elementwise addition without
-        #         extra projections.
+        """[Codex] Normalize the updated stream so the MLP can react to information just retrieved
+            by attention. Both branches return [B,T,C], allowing elementwise addition without
+            extra projections."""
         x = x + self.mlp(norm(x))
         return x
 
@@ -220,20 +220,20 @@ class GPT(nn.Module):
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         if padded_vocab_size != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
-        # [Codex] Register the lookup table and every block as child modules. This lets PyTorch
-        #         discover their parameters for optimization, device moves and checkpointing. Each
-        #         layer has its own weights.
+        """[Codex] Register the lookup table and every block as child modules.
+            This lets PyTorch discover their parameters for optimization, device moves and
+            checkpointing. Each layer has its own weights."""
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
-        # [Codex] The output vocabulary projection has independent weights. The input table reads
-        #         one row per ID, while the output layer scores every vocabulary row for each
-        #         position.
+        """[Codex] The output vocabulary projection has independent weights.
+            The input table reads one row per ID, while the output layer scores every vocabulary
+            row for each position."""
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
-        # [Codex] Learn two scalars per layer. One rescales the current stream and one reintroduces
-        #         the starting features. Their separate parameter groups receive different update
-        #         rates. The values below are placeholders until init_weights runs.
+        """[Codex] Learn two scalars per layer. One rescales the current stream and one reintroduces
+            the starting features. Their separate parameter groups receive different update
+            rates. The values below are placeholders until init_weights runs."""
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
         # Smear: mix previous token's embedding into current token (cheap bigram-like info)
@@ -241,16 +241,16 @@ class GPT(nn.Module):
         self.smear_lambda = nn.Parameter(torch.zeros(1))
         # Backout: subtract cached mid-layer residual before final norm to remove low-level features
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
-        # [Codex] A selected layer stores one vector per vocabulary entry, with exactly enough
-        #         channels to reshape into its K/V heads. Increasing the vocabulary grows each of
-        #         these tables.
+        """[Codex] A selected layer stores one vector per vocabulary entry, with exactly enough
+            channels to reshape into its K/V heads. Increasing the vocabulary grows each of
+            these tables."""
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
         self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(padded_vocab_size, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
-        # [Codex] Compute the rotation tables once and reuse slices in all blocks. Extra positions
-        #         allow decoding beyond the training length without recalculating trigonometric
-        #         functions at each step. This table alone does not extend a layer's attention
-        #         window.
+        """[Codex] Compute the rotation tables once and reuse slices in all blocks.
+            Extra positions allow decoding beyond the training length without recalculating
+            trigonometric functions at each step. This table alone does not extend a layer's
+            attention window."""
         self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute should be enough, TODO make nicer?
         head_dim = config.n_embd // config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
@@ -273,9 +273,9 @@ class GPT(nn.Module):
             mlp.c_proj:      zeros
         """
 
-        # [Codex] Two numbers differ from the summary above. The embedding standard deviation
-        #         is 0.8 and the MLP input uses 0.4 times the attention initialization scale.
-        #         Small output weights make the initial next-token distribution close to uniform.
+        """[Codex] Two numbers differ from the summary above. The embedding standard deviation
+            is 0.8 and the MLP input uses 0.4 times the attention initialization scale.
+            Small output weights make the initial next-token distribution close to uniform."""
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.8)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
 
@@ -286,16 +286,16 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
-            # [Codex] Starting both output projections at zero makes the two residual updates
-            #         vanish initially. The projections themselves can learn on the first backward
-            #         pass. Gradients to the earlier branch weights must pass through those zero
-            #         matrices first.
+            """[Codex] Starting both output projections at zero makes the two residual updates
+                vanish initially. The projections themselves can learn on the first backward
+                pass. Gradients to the earlier branch weights must pass through those zero
+                matrices first."""
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
-        # [Codex] Initialize a linear ramp from 1.15 to 1.05 over the blocks. With only one
-        #         block, max keeps the denominator nonzero and the first coefficient stays 1.15.
+        """[Codex] Initialize a linear ramp from 1.15 to 1.05 over the blocks. With only one
+            block, max keeps the denominator nonzero and the first coefficient stays 1.15."""
         n_layer = self.config.n_layer
         for i in range(n_layer):
             self.resid_lambdas.data[i] = 1.15 - (0.10 * i / max(n_layer - 1, 1))
@@ -303,9 +303,9 @@ class GPT(nn.Module):
         for i in range(n_layer):
             self.x0_lambdas.data[i] = 0.20 - (0.15 * i / max(n_layer - 1, 1))
 
-        # [Codex] Start with no previous-token contribution and subtract a fraction of the saved
-        #         stream. Explicit writes matter because to_empty allocated storage without
-        #         initializing its contents.
+        """[Codex] Start with no previous-token contribution and subtract a fraction of the saved
+            stream. Explicit writes matter because to_empty allocated storage without
+            initializing its contents."""
         torch.nn.init.zeros_(self.smear_lambda)
         torch.nn.init.constant_(self.backout_lambda, 0.2)
         torch.nn.init.uniform_(self.smear_gate.weight, 0.0, 0.02)
@@ -337,9 +337,9 @@ class GPT(nn.Module):
         # autodetect the device from model embeddings
         if device is None:
             device = self.transformer.wte.weight.device
-        # [Codex] Each pair of channels rotates at a different frequency. Form the full
-        #         position-by-frequency grid with one outer product and reuse it across heads
-        #         instead of looping over individual tokens.
+        """[Codex] Each pair of channels rotates at a different frequency.
+            Form the full position-by-frequency grid with one outer product and reuse it across
+            heads instead of looping over individual tokens."""
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
         inv_freq = 1.0 / (base ** (channel_range / head_dim))
         # stride the time steps
@@ -364,9 +364,9 @@ class GPT(nn.Module):
         """
         pattern = config.window_pattern.upper()
         assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
-        # [Codex] A short window limits earlier keys for each query. Kernels that can skip
-        #         out-of-window work benefit most. A dense masked implementation may still compute
-        #         the entire square of scores.
+        """[Codex] A short window limits earlier keys for each query.
+            Kernels that can skip out-of-window work benefit most. A dense masked implementation
+            may still compute the entire square of scores."""
         long_window = config.sequence_len
         short_window = -(-long_window // 4 // 128) * 128  # [Codex] Round a quarter context up to a 128-token multiple (2048 gives 512).
         char_to_window = {
@@ -402,9 +402,9 @@ class GPT(nn.Module):
         attn_flops = 0
         for window_size in self.window_sizes:
             window = window_size[0]  # (left, right) tuple, we use left
-            # [Codex] This counts arithmetic, not elapsed time. Memory traffic, kernel launches and
-            #         synchronization can dominate small models even when their estimated FLOP
-            #         counts are low.
+            """[Codex] This counts arithmetic, not elapsed time.
+                Memory traffic, kernel launches and synchronization can dominate small models
+                even when their estimated FLOP counts are low."""
             effective_seq = t if window < 0 else min(window, t)
             attn_flops += 12 * h * q * effective_seq
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
@@ -427,9 +427,9 @@ class GPT(nn.Module):
         """
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
-        # [Codex] A cached decode step compares one new query per head with the visible prefix.
-        #         Each pair contributes a dot product and a weighted value accumulation, about four
-        #         operations per channel.
+        """[Codex] A cached decode step compares one new query per head with the visible prefix.
+            Each pair contributes a dot product and a weighted value accumulation, about four
+            operations per channel."""
         attn_flops = sum(4 * h * q * min(context_len, window) for window, _ in self.window_sizes)
         decode_flops = 2 * self.num_matmul_params() + attn_flops
         return decode_flops
@@ -439,9 +439,9 @@ class GPT(nn.Module):
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
         attn_flops = 0
-        # [Codex] Early prompt positions see only a short prefix. Sum 1 + ... + w for this ramp and
-        #         then charge w positions per remaining query. These are useful causal pairs,
-        #         independent of backend padding.
+        """[Codex] Early prompt positions see only a short prefix.
+            Sum 1 + ... + w for this ramp and then charge w positions per remaining query. These
+            are useful causal pairs, independent of backend padding."""
         for window, _ in self.window_sizes:
             w = min(window, num_tokens)
             attended_tokens = w * (w + 1) // 2 + (num_tokens - w) * w # ramp up to w, then flat
@@ -453,9 +453,9 @@ class GPT(nn.Module):
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = COMPUTE_DTYPE.itemsize # the KV cache is kept in the compute dtype
-        # [Codex] Store one key and one value per K/V head in every layer. Multiply by batch size
-        #         and allocated capacity to estimate the two cache buffers, excluding metadata and
-        #         the previous embedding.
+        """[Codex] Store one key and one value per K/V head in every layer.
+            Multiply by batch size and allocated capacity to estimate the two cache buffers,
+            excluding metadata and the previous embedding."""
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):
@@ -464,9 +464,9 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = COMPUTE_DTYPE.itemsize
         total = 0
-        # [Codex] Storage reserves the full capacity. The amount a decode step needs to read
-        #         depends on the visible context in each layer and can be smaller for a short
-        #         window.
+        """[Codex] Storage reserves the full capacity.
+            The amount a decode step needs to read depends on the visible context in each layer
+            and can be smaller for a short window."""
         for window, _ in self.window_sizes:
             total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * min(context_len, window)
         return total
@@ -484,8 +484,8 @@ class GPT(nn.Module):
         can experiment with which combination gives the cleanest scaling laws.
         """
         # Count each group separately (mirrors the grouping in setup_optimizers)
-        # [Codex] Separate lookup tables from dense projections so a scaling study can compare
-        #         model storage with the number of weights used in matrix multiplies per token.
+        """[Codex] Separate lookup tables from dense projections so a scaling study can compare
+            model storage with the number of weights used in matrix multiplies per token."""
         wte = sum(p.numel() for p in self.transformer.wte.parameters())
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
@@ -505,9 +505,9 @@ class GPT(nn.Module):
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
         model_dim = self.config.n_embd
 
-        # [Codex] Group by the role a parameter plays. Block matrices use Muon. The lookup tables,
-        #         output head and small stream controls get AdamW with separate rates and decay
-        #         settings.
+        """[Codex] Group by the role a parameter plays.
+            Block matrices use Muon. The lookup tables, output head and small stream controls get
+            AdamW with separate rates and decay settings."""
         matrix_params = list(self.transformer.h.parameters())
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
@@ -531,9 +531,9 @@ class GPT(nn.Module):
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
-        # [Codex] Stack only equal-shaped matrices. This lets Muon process several layers with
-        #         batched matrix products, trading temporary stack space for fewer individual
-        #         kernel launches.
+        """[Codex] Stack only equal-shaped matrices.
+            This lets Muon process several layers with batched matrix products, trading temporary
+            stack space for fewer individual kernel launches."""
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
             param_groups.append(dict(
@@ -542,47 +542,47 @@ class GPT(nn.Module):
             ))
 
         optimizer = MuonAdamW(param_groups)
-        # [Codex] Keep the baseline so a schedule can rescale it each step without compounding the
-        #         previous multiplier.
+        """[Codex] Keep the baseline so a schedule can rescale it each step without compounding the
+            previous multiplier."""
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
         return optimizer
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
-        # [Codex] idx holds integer token IDs. With targets this computes the training objective.
-        #         Without them it returns vocabulary scores for every supplied position. T counts
-        #         new inputs, which can be just one token when a cache supplies the prefix.
+        """[Codex] idx holds integer token IDs. With targets this computes the training objective.
+            Without them it returns vocabulary scores for every supplied position. T counts
+            new inputs, which can be just one token when a cache supplies the prefix."""
         B, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
         assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
-        # [Codex] A single new token after a length-N prefix must rotate at position N. Slicing
-        #         these buffers supplies the same absolute positions that a full forward pass would
-        #         use.
+        """[Codex] A single new token after a length-N prefix must rotate at position N.
+            Slicing these buffers supplies the same absolute positions that a full forward pass
+            would use."""
         T0 = 0 if kv_cache is None else kv_cache.get_pos()
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
 
-        # [Codex] Gather [B,T,C] features by row index. This avoids constructing a [B,T,vocab]
-        #         one-hot input. Repeated IDs share a row and their gradient contributions add
-        #         during backpropagation.
+        """[Codex] Gather [B,T,C] features by row index.
+            This avoids constructing a [B,T,vocab] one-hot input. Repeated IDs share a row and
+            their gradient contributions add during backpropagation."""
         x = self.transformer.wte(idx) # embed current token
         x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 
-        # [Codex] Give each position a gated shortcut to its immediate predecessor. Adjacent slices
-        #         align t with t-1, so the first position stays untouched. This costs linear work
-        #         in sequence length.
+        """[Codex] Give each position a gated shortcut to its immediate predecessor.
+            Adjacent slices align t with t-1, so the first position stays untouched. This costs
+            linear work in sequence length."""
         if kv_cache is None:
             # Training / naive generate: full sequence available, use fast slice
             assert T > 1, "Training forward pass should have T > 1"
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
             x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
-            # [Codex] Save the last vector before mixing. The next one-token call can then recover
-            #         the same neighbor contribution without reading the whole prompt or
-            #         recursively mixing older tokens.
+            """[Codex] Save the last vector before mixing.
+                The next one-token call can then recover the same neighbor contribution without
+                reading the whole prompt or recursively mixing older tokens."""
             x_pre_smear = kv_cache.prev_embedding
             kv_cache.prev_embedding = x[:, -1:, :]
             if T > 1:
@@ -594,32 +594,32 @@ class GPT(nn.Module):
                 gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
                 x = x + gate * x_pre_smear
 
-        # [Codex] Keep references to the starting features and one intermediate result. Rebinding x
-        #         in the loop leaves these tensors available without copying a snapshot of every
-        #         layer.
+        """[Codex] Keep references to the starting features and one intermediate result.
+            Rebinding x in the loop leaves these tensors available without copying a snapshot of
+            every layer."""
         x0 = x  # save initial normalized embedding for x0 residual
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
         x_backout = None
         for i, block in enumerate(self.transformer.h):
-            # [Codex] The scalar blend broadcasts across every example, token and channel. Selected
-            #         blocks also gather their value embeddings by ID before performing attention
-            #         and the MLP.
+            """[Codex] The scalar blend broadcasts across every example, token and channel.
+                Selected blocks also gather their value embeddings by ID before performing
+                attention and the MLP."""
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
-        # [Codex] Subtract a learned fraction of the saved features, then restore the scale for the
-        #         vocabulary projection. For two layers the saved index is 1, so it is already the
-        #         last block.
+        """[Codex] Subtract a learned fraction of the saved features, then restore the scale for the
+            vocabulary projection. For two layers the saved index is 1, so it is already the
+            last block."""
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
 
-        # [Codex] A [B,T,V] float32 result alone occupies 4*B*T*V bytes. At large vocabularies this
-        #         can exceed the storage for a block's activations. Drop padded columns before
-        #         scoring targets.
+        """[Codex] A [B,T,V] float32 result alone occupies 4*B*T*V bytes.
+            At large vocabularies this can exceed the storage for a block's activations. Drop
+            padded columns before scoring targets."""
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
         logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
         logits = logits[..., :self.config.vocab_size] # slice to remove padding
@@ -627,10 +627,10 @@ class GPT(nn.Module):
         logits = softcap * torch.tanh(logits / softcap)  # [Codex] Near zero tanh is nearly linear. Large scores approach the cap smoothly.
 
         if targets is not None:
-            # [Codex] Flatten batch and time in matching order. Cross-entropy applies log-softmax
-            #         to each vocabulary row and charges the negative log probability of its
-            #         shifted target. Ignored targets (-1) contribute no loss. Reduction 'none'
-            #         retains each position for evaluation.
+            """[Codex] Flatten batch and time in matching order.
+                Cross-entropy applies log-softmax to each vocabulary row and charges the negative
+                log probability of its shifted target. Ignored targets (-1) contribute no loss.
+                Reduction 'none' retains each position for evaluation."""
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
             return loss
         else:
@@ -652,29 +652,29 @@ class GPT(nn.Module):
             rng = torch.Generator(device=device)
             rng.manual_seed(seed)
         ids = torch.tensor([tokens], dtype=torch.long, device=device) # add batch dim
-        # [Codex] This simple reference recomputes the entire growing sequence on every iteration.
-        #         Only the last row predicts a new token. Engine.generate caches earlier work for
-        #         repeated decoding.
+        """[Codex] This simple reference recomputes the entire growing sequence on every iteration.
+            Only the last row predicts a new token. Engine.generate caches earlier work for
+            repeated decoding."""
         for _ in range(max_tokens):
             logits = self.forward(ids) # (B, T, vocab_size)
             logits = logits[:, -1, :] # (B, vocab_size)
             if top_k is not None and top_k > 0:
-                # [Codex] Keep scores at least as large as the kth highest. Assigning -infinity to
-                #         the others makes their probability zero, but this version still processes
-                #         a full vocabulary row.
+                """[Codex] Keep scores at least as large as the kth highest.
+                    Assigning -infinity to the others makes their probability zero, but this
+                    version still processes a full vocabulary row."""
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float('Inf')
             if temperature > 0:
-                # [Codex] Dividing by a smaller positive temperature increases probability
-                #         differences. Zero uses argmax below, avoiding both division by zero and a
-                #         random draw.
+                """[Codex] Dividing by a smaller positive temperature increases probability
+                    differences. Zero uses argmax below, avoiding both division by zero and a
+                    random draw."""
                 logits = logits / temperature
                 probs = F.softmax(logits, dim=-1)
                 next_ids = torch.multinomial(probs, num_samples=1, generator=rng)
             else:
                 next_ids = torch.argmax(logits, dim=-1, keepdim=True)
-            # [Codex] Concatenation copies the growing ID tensor. Reading the result with item()
-            #         can also synchronize the accelerator before Python yields each token.
+            """[Codex] Concatenation copies the growing ID tensor. Reading the result with item()
+                can also synchronize the accelerator before Python yields each token."""
             ids = torch.cat((ids, next_ids), dim=1)
             token = next_ids.item()
             yield token
