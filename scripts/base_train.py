@@ -82,11 +82,11 @@ user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
-device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+device_type = autodetect_device_type() if args.device_type == "" else args.device_type # args.device_type is populated by Python's argparse from the --device-type CLI flag
+ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type) # ddp: Distributed Data Parallel, PyTorch's multi-process/multi-GPU training paradigm, typically launched via torchrun
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
-synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
-get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None          # a function, anonymous no-op function for CPU/MPS
+get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0 # a function, anonymous no-op function for CPU/MPS
 if device_type == "cuda":
     gpu_device_name = torch.cuda.get_device_name(0)
     gpu_peak_flops = get_peak_flops(gpu_device_name)
