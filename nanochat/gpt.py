@@ -224,13 +224,13 @@ class GPT(nn.Module):
             This lets PyTorch discover their parameters for optimization, device moves and
             checkpointing. Each layer has its own weights."""
         self.transformer = nn.ModuleDict({
-            "wte": nn.Embedding(padded_vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
+            "wte": nn.Embedding(padded_vocab_size, config.n_embd),                                 # Embedding table: each token ID maps to a learned vector. The name(Weight/Word Token Embedding) also comes from familiar GPT implementations, such as GPT-2’s transformer.wte.
+            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]), # hidden/layer stack, Block: one Transformer layer
         })
         """[Codex] The output vocabulary projection has independent weights.
             The input table reads one row per ID, while the output layer scores every vocabulary
             row for each position."""
-        self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
+        self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False) #  language-model head: the final projection that turns each hidden-state vector into logits for every token in the vocabulary
         """[Codex] Learn two scalars per layer. One rescales the current stream and one reintroduces
             the starting features. Their separate parameter groups receive different update
             rates. The values below are placeholders until init_weights runs."""
@@ -548,7 +548,7 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'): # [me] Not called via the special method in PyTorch, defines the "forward pass" of the model.
         """[Codex] idx holds integer token IDs. With targets this computes the training objective.
             Without them it returns vocabulary scores for every supplied position. T counts
             new inputs, which can be just one token when a cache supplies the prefix."""
@@ -566,8 +566,8 @@ class GPT(nn.Module):
 
         """[Codex] Gather [B,T,C] features by row index.
             This avoids constructing a [B,T,vocab] one-hot input. Repeated IDs share a row and
-            their gradient contributions add during backpropagation."""
-        x = self.transformer.wte(idx) # embed current token
+            their gradient contributions add during backpropagation. [me] transformer.wte is not trained separately—it is trained jointly with the rest of the model via backpropagation and the optimizer in the training loops."""
+        x = self.transformer.wte(idx) # embed current token, [me] wte is resolved to "wte" in the transformer module dict, Embedding.forward is called
         x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 

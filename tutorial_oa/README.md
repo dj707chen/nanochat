@@ -182,7 +182,7 @@ q
 
 ### One sentence supplies four training examples
 
-[`trace.py:117–123`](trace.py#L117-L123) starts with `[0, 2, 3, 0, 4]`, our encoding of `red dot is red .`. Drop the last ID for the inputs and the first ID for the targets.
+[`trace.py:121–127`](trace.py#L121-L127) starts with `[0, 2, 3, 0, 4]`, our encoding of `red dot is red .`. Drop the last ID for the inputs and the first ID for the targets.
 
 | Position `t` | Input `x[t]` | Prefix the model may use | Correct next token `y[t]` |
 |---|---|---|---|

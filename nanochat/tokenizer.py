@@ -28,8 +28,8 @@ SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| 
 # -----------------------------------------------------------------------------
 # Tokenizer based on rustbpe + tiktoken combo
 import pickle
-import rustbpe
-import tiktoken
+import rustbpe  # [me] tiktoken and rustbpe are complementary Rust-backed Python libraries rather than direct competitors: https://github.com/karpathy/rustbpe/blob/master/README.md?plain=1#L9
+import tiktoken # [me] rustbpe trains custom BPE vocabularies, while tiktoken runs fast inference using pre-trained vocabularies.
 
 class RustBPETokenizer:
     """Light wrapper around tiktoken (for efficient inference) but train with rustbpe"""
