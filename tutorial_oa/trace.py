@@ -111,6 +111,10 @@ def check_predictions(model, x):
 def main():
     """[Codex] A fixed seed makes repeated runs easier to compare. With these small matrices the
         work of coordinating CPU threads can exceed the arithmetic they would share."""
+    """[me, GPT6.1 Terra] It means that splitting a small matrix calculation across multiple CPU threads can take more time to coordinate than the calculation itself takes.
+        For each operation, PyTorch may need to distribute work among threads and wait for them to finish. With this tiny model, each thread has very 
+        little arithmetic to do, so that overhead can outweigh the benefit of parallelism.
+        torch.set_num_threads(1) avoids that overhead by using one thread for PyTorch’s CPU operations. For larger matrices, multiple threads are often faster."""
     torch.manual_seed(42)
     torch.set_num_threads(1)
     # [Codex] A five-entry dictionary lets us focus on the Transformer before learning BPE.
@@ -158,6 +162,7 @@ def main():
 
     check_predictions(model, x)
 
+print("__name__:", __name__)
 
 if __name__ == "__main__":
     main()
