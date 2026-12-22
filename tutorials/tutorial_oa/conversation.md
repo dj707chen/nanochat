@@ -157,3 +157,71 @@ Converted all multiline `[Codex]` notes in Python files, notebooks, and tutorial
 I updated the [tutorial](README.md) for the renamed `tutorial_oa` folder and verified all 69 source links. Python line numbers stayed the same.
 
 CPU and Apple GPU training and inference passed. The test run had 38 passes, 14 hardware skips, and six exclusions for destructive-operation probes and the unsupported macOS memory limit.
+
+## 6. Understanding RMSNorm
+
+### User
+
+What is “Root Mean Square Layer Normalization”?
+
+### Assistant
+
+**Root Mean Square Layer Normalization (RMSNorm)** is a normalization operation that keeps a vector's values on a stable scale. It divides each vector by the square root of its average squared value, plus a small epsilon for numerical stability:
+
+$$
+\operatorname{RMSNorm}(x)
+=
+\frac{x}{\sqrt{\operatorname{mean}(x^2)+\epsilon}}
+$$
+
+For example, with $x=[3,4]$:
+
+$$
+\operatorname{mean}(x^2)=\frac{3^2+4^2}{2}=12.5
+$$
+
+$$
+\operatorname{RMSNorm}(x)
+=
+\frac{[3,4]}{\sqrt{12.5+\epsilon}}
+\approx [0.848,1.131]
+$$
+
+NanoChat implements it in [`nanochat/gpt.py`](../nanochat/gpt.py#L48-L49):
+
+```python
+def norm(x):
+    return F.rms_norm(x, (x.size(-1),))
+```
+
+Here `x.size(-1)` means “normalize over the last dimension.” If `x` has shape `[B, T, C]`, each of the `B × T` vectors of length `C` is normalized independently. If `x` represents a query or key head with shape `[..., D]`, it instead normalizes each vector of length `D` independently.
+
+RMSNorm differs from ordinary LayerNorm in two important ways:
+
+- It has no mean subtraction; it preserves the vector's original average offset.
+- The basic implementation has no learned scale or bias parameters.
+
+NanoChat uses `norm()` before residual branches and to normalize Q and K. That gives attention and MLP layers well-scaled inputs while avoiding the extra affine parameters used by many LayerNorm implementations.
+
+## 7. Where `transformer.wte` is trained
+
+### User
+
+`transformer.wte` is used here at line 570, where is it trained?
+
+### Assistant
+
+`transformer.wte` is not trained separately—it is trained jointly with the rest of the model via backpropagation and the optimizer in the training loops.
+
+How its weights get updated:
+
+1. **Initialization**: `wte.weight` is created as an `nn.Embedding` parameter in [`nanochat/gpt.py`](../nanochat/gpt.py#L227) and initialized with a normal distribution in [`nanochat/gpt.py`](../nanochat/gpt.py#L279).
+2. **Registered with the optimizer**: [`GPT.setup_optimizer`](../nanochat/gpt.py#L505-L528) collects `self.transformer.wte.parameters()` into `embedding_params` ([`nanochat/gpt.py`](../nanochat/gpt.py#L513)) and puts them in an `adamw` parameter group ([`nanochat/gpt.py`](../nanochat/gpt.py#L528)).
+3. **Gradients & weight updates**: During each training step, `loss.backward()` computes gradients for every row of `wte.weight` that was looked up in `forward()`, and `optimizer.step()` updates those weights via [`MuonAdamW.step`](../nanochat/optim.py#L468-L498).
+
+Where those training loops live:
+
+- **Pretraining**: [`scripts/base_train.py`](../scripts/base_train.py#L347), [`loss.backward()`](../scripts/base_train.py#L580-L585), [`optimizer.step()`](../scripts/base_train.py#L613)
+- **Supervised fine-tuning (SFT)**: [`scripts/chat_sft.py`](../scripts/chat_sft.py#L142), [`loss.backward()`](../scripts/chat_sft.py#L474-L476), [`optimizer.step()`](../scripts/chat_sft.py#L498)
+- **Reinforcement learning (RL)**: [`scripts/chat_rl.py`](../scripts/chat_rl.py#L221), [`loss.backward()`](../scripts/chat_rl.py#L311), [`optimizer.step()`](../scripts/chat_rl.py#L343)
+- **Tutorial scripts**: [`trace.py`](trace.py#L149-L160) and [`fit_chat.py`](fit_chat.py#L47-L60) (which pass `model.parameters()` directly to `torch.optim.AdamW`)
