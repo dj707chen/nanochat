@@ -1,28 +1,13 @@
-"""
-Test the combined MuonAdamW optimizer (single rank, no process group).
-The AdamW half is checked against torch.optim.AdamW as a reference;
-the Muon half is checked behaviorally (determinism + convergence).
+"""Check AdamW against PyTorch and test Muon on Apple silicon."""
 
-Requires a GPU (the fused kernels are compiled on first use, which
-dominates the runtime of this file).
-
-python -m pytest tests/test_optim.py -v
-"""
-
-import pytest
 import torch
 
-cuda_available = torch.cuda.is_available()
-pytestmark = pytest.mark.skipif(not cuda_available, reason="optimizer tests require CUDA")
+from nanochat.optim import MuonAdamW
 
-if cuda_available:
-    from nanochat.optim import MuonAdamW
+DEVICE = "mps"
 
-DEVICE = "cuda"
-
-# keep shapes small and reuse them across tests so the fused kernels compile once
-ADAMW_SMALL_SHAPE = (48,)        # numel < 1024 path
-ADAMW_LARGE_SHAPE = (1024, 4)    # numel >= 1024 path
+ADAMW_SMALL_SHAPE = (48,)
+ADAMW_LARGE_SHAPE = (1024, 4)
 MUON_WIDE_SHAPE = (32, 64)
 MUON_TALL_SHAPE = (64, 32)
 
@@ -46,7 +31,7 @@ def make_params_and_groups(seed=1337, offset=0.0, targets=None):
 
 
 def test_adamw_matches_torch_reference():
-    """Our fused AdamW must agree with torch.optim.AdamW (both decoupled wd)."""
+    """Our AdamW must agree with torch.optim.AdamW (both decoupled wd)."""
     hypers = dict(lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
     p_ours = torch.nn.Parameter(torch.randn(64, 32, device=DEVICE))
     p_ref = torch.nn.Parameter(p_ours.detach().clone())
@@ -108,7 +93,7 @@ def test_muon_update_is_orthogonalized():
     p.grad = torch.randn(p.shape, generator=torch.Generator(device=DEVICE).manual_seed(0), device=DEVICE)
     opt.step()
     # with lr=1, wd=0: p_new = -update, so the update is just -p
-    svals = torch.linalg.svdvals(-p.detach().float())
+    svals = torch.linalg.svdvals(-p.detach().float().cpu())
     # NorMuon variance reduction rescales the magnitude, so normalize by the mean
     svals = svals / svals.mean()
     assert svals.max() / svals.min() < 4.0, f"update far from semi-orthogonal: {svals}"

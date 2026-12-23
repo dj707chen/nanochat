@@ -32,8 +32,15 @@ def test_timeout_kills_infinite_loop():
 
 
 def test_memory_limit():
-    # 1GB allocation against the 256MB default limit
-    result = execute_code("x = bytearray(1024 * 1024 * 1024)")
+    # Hold the allocation across memory samples without reserving a full GB.
+    result = execute_code("import time; x = bytearray(64 * 1024 * 1024); time.sleep(0.2)",
+                          maximum_memory_bytes=32 * 1024 * 1024)
+    assert not result.success
+    assert result.memory_exceeded
+
+
+def test_memory_error_is_reported():
+    result = execute_code("raise MemoryError")
     assert not result.success
     assert result.memory_exceeded
 

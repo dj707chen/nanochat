@@ -1,13 +1,13 @@
-"""Follow a token through NanoChat. Run `python -m tutorial_oa.trace` from the repo root."""
+"""Follow a token through NanoChat. Run `python -m tutorials.tutorial_oa.trace` from the repo root."""
 
 import math
 import os
 
-"""[Codex] Set these switches before importing NanoChat.
-    Its optimizer uses torch.compile decorators at import time. Eager execution keeps Python
-    breakpoints predictable and avoids compiling kernels for a four-token CPU experiment."""
-if __name__ == "__main__":  # [Codex] CPU debugger settings, applied before torch imports
-    os.environ["TORCH_COMPILE_DISABLE"] = "1"
+"""[Codex] Use float32 throughout this exercise.
+    The attention hook reconstructs the weight matrix in the same precision
+    so its output can be compared directly with the model projection."""
+
+if __name__ == "__main__":
     os.environ["NANOCHAT_DTYPE"] = "float32"
 
 import torch
@@ -29,7 +29,7 @@ def inspect_attention(attn, inputs, output):
     B, T, _ = x.shape
     H, D = attn.n_head, attn.head_dim
     # [Codex] Only this lab's first block, with full attention and no extra value table.
-    assert ve is None and cache is None and window[0] >= T and H == attn.n_kv_head
+    assert ve is None and cache is None and window >= T and H == attn.n_kv_head
     """[Codex] A query describes what this position is looking for, a key describes what a source
         can match, and a value carries its message. Each view splits 32 channels into two
         16-channel heads without copying the projections."""

@@ -7,6 +7,7 @@ import torch
 
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
+from nanochat.common import add_device_argument, compute_init
 
 
 """[Codex] The extra pass for inspecting logits and the decoding loop both run without a backward
@@ -17,7 +18,7 @@ def main():
         This isolates decoding choices from differences in the learned weights."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt")
-    parser.add_argument("--device-type", choices=["cpu", "mps"], default="cpu")
+    add_device_argument(parser)
     parser.add_argument("--model-tag", default="mac2")
     parser.add_argument("--step", type=int, default=20)
     parser.add_argument("--temperature", type=float, default=0.0)
@@ -28,7 +29,7 @@ def main():
         parser.error("Temperature must be finite and nonnegative.")
     """[Codex] Load the matching architecture, weights and tokenizer once. Changing the device moves
         the model's computation, while tokenization and display still happen on the CPU."""
-    device = torch.device(args.device_type)
+    device = compute_init(args.device_type)
     model, tok, _ = load_model("base", device, phase="eval",
                                model_tag=args.model_tag, step=args.step)
     """[Codex] Prefix the beginning-of-sequence ID used during training.

@@ -8,13 +8,8 @@ Supports three evaluation modes (comma-separated):
 
 Default is all three: --eval core,bpb,sample
 
-Examples:
-
-    # Evaluate a nanochat model (e.g. d24) using 8 GPUs
-    torchrun --nproc_per_node=8 -m scripts.base_eval --model-tag d24 --device-batch-size=16
-
-    # Quick/approximate evaluation using a single GPU
-    python -m scripts.base_eval --model-tag d24 --device-batch-size=16 --max-per-task=100 --split-tokens=524288
+Example:
+    python -m scripts.base_eval --model-tag d6 --max-per-task=16 --split-tokens=16384
 """
 import os
 import csv
@@ -26,13 +21,12 @@ import random
 import zipfile
 import tempfile
 import argparse
-import torch
 
-from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
+from nanochat.common import add_device_argument, compute_init, download_file_with_lock, get_base_dir
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import load_model
 from nanochat.core_eval import evaluate_task
-from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
+from nanochat.dataloader import tokenizing_data_loader_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 
@@ -51,7 +45,7 @@ def place_eval_bundle(file_path):
             zip_ref.extractall(tmpdir)
         extracted_bundle_dir = os.path.join(tmpdir, "eval_bundle")
         shutil.move(extracted_bundle_dir, eval_bundle_dir)
-    print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
+    print(f"Placed eval_bundle directory at {eval_bundle_dir}")
 
 
 def evaluate_core(model, tokenizer, device, max_per_task=-1):
@@ -94,7 +88,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
             'num_fewshot': task['num_fewshot'][0],
             'continuation_delimiter': task.get('continuation_delimiter', ' ')
         }
-        print0(f"Evaluating: {label} ({task_meta['num_fewshot']}-shot, type: {task_meta['task_type']})... ", end='')
+        print(f"Evaluating: {label} ({task_meta['num_fewshot']}-shot, type: {task_meta['task_type']})... ", end='')
 
         data_path = os.path.join(data_base_path, task_meta['dataset_uri'])
         with open(data_path, 'r', encoding='utf-8') as f:
@@ -112,7 +106,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
         centered_result = (accuracy - 0.01 * random_baseline) / (1.0 - 0.01 * random_baseline)
         centered_results[label] = centered_result
         elapsed = time.time() - start_time
-        print0(f"accuracy: {accuracy:.4f} | centered: {centered_result:.4f} | time: {elapsed:.2f}s")
+        print(f"accuracy: {accuracy:.4f} | centered: {centered_result:.4f} | time: {elapsed:.2f}s")
 
     core_metric = sum(centered_results.values()) / len(centered_results)
     out = {
@@ -131,9 +125,9 @@ def main():
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
     parser.add_argument('--step', type=int, default=None, help='Model step to load (default = last)')
     parser.add_argument('--max-per-task', type=int, default=-1, help='Max examples per CORE task (-1 = all)')
-    parser.add_argument('--device-batch-size', type=int, default=32, help='Per-device batch size for BPB evaluation')
-    parser.add_argument('--split-tokens', type=int, default=40*524288, help='Number of tokens to evaluate per split for BPB')
-    parser.add_argument('--device-type', type=str, default='', help='cuda|cpu|mps (empty = autodetect)')
+    parser.add_argument('--device-batch-size', type=int, default=4, help='Per-device batch size for BPB evaluation')
+    parser.add_argument('--split-tokens', type=int, default=16384, help='Number of tokens to evaluate per split for BPB')
+    add_device_argument(parser)
     args = parser.parse_args()
 
     # Parse evaluation modes
@@ -143,9 +137,7 @@ def main():
     if invalid:
         parser.error(f"Invalid eval modes: {invalid}. Valid: {valid_modes}")
 
-    # Distributed / precision setup
-    device_type = autodetect_device_type() if args.device_type == '' else args.device_type
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    device = compute_init(args.device_type)
     # Load model and tokenizer
     model, tokenizer, meta = load_model("base", device, phase="eval", model_tag=args.model_tag, step=args.step)
     sequence_len = meta["model_config"]["sequence_len"]
@@ -153,8 +145,8 @@ def main():
     model_name = f"base_model (step {meta['step']})"
     model_slug = f"base_model_{meta['step']:06d}"
 
-    print0(f"Evaluating model: {model_name}")
-    print0(f"Eval modes: {', '.join(sorted(eval_modes))}")
+    print(f"Evaluating model: {model_name}")
+    print(f"Eval modes: {', '.join(sorted(eval_modes))}")
 
     # Results to log
     core_results = None
@@ -164,79 +156,75 @@ def main():
 
     # --- Sampling ---
     if 'sample' in eval_modes:
-        print0("\n" + "="*80)
-        print0("Model Samples")
-        print0("="*80)
-        if ddp_rank == 0:
-            prompts = [
-                "The capital of France is",
-                "The chemical symbol of gold is",
-                "If yesterday was Friday, then tomorrow will be",
-                "The opposite of hot is",
-                "The planets of the solar system are:",
-                "My favorite color is",
-                "If 5*x + 3 = 13, then x is",
-            ]
-            engine = Engine(model, tokenizer)
-            print0("\nConditioned samples:")
-            for prompt in prompts:
-                tokens = tokenizer(prompt, prepend="<|bos|>")
-                sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
-                sample_str = tokenizer.decode(sample[0])
-                print0("-" * 80)
-                print0(sample_str)
-                samples.append(sample_str)
+        print("\n" + "="*80)
+        print("Model Samples")
+        print("="*80)
+        prompts = [
+            "The capital of France is",
+            "The chemical symbol of gold is",
+            "If yesterday was Friday, then tomorrow will be",
+            "The opposite of hot is",
+            "The planets of the solar system are:",
+            "My favorite color is",
+            "If 5*x + 3 = 13, then x is",
+        ]
+        engine = Engine(model, tokenizer)
+        print("\nConditioned samples:")
+        for prompt in prompts:
+            tokens = tokenizer(prompt, prepend="<|bos|>")
+            sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
+            sample_str = tokenizer.decode(sample[0])
+            print("-" * 80)
+            print(sample_str)
+            samples.append(sample_str)
 
-            print0("\nUnconditioned samples:")
-            tokens = tokenizer("", prepend="<|bos|>")
-            uncond, _ = engine.generate_batch(tokens, num_samples=8, max_tokens=128, temperature=1.0)
-            for sample in uncond:
-                sample_str = tokenizer.decode(sample)
-                print0("-" * 80)
-                print0(sample_str)
-                unconditioned_samples.append(sample_str)
+        print("\nUnconditioned samples:")
+        tokens = tokenizer("", prepend="<|bos|>")
+        uncond, _ = engine.generate_batch(tokens, num_samples=8, max_tokens=128, temperature=1.0)
+        for sample in uncond:
+            sample_str = tokenizer.decode(sample)
+            print("-" * 80)
+            print(sample_str)
+            unconditioned_samples.append(sample_str)
 
     # --- BPB evaluation ---
     if 'bpb' in eval_modes:
-        print0("\n" + "="*80)
-        print0("BPB Evaluation")
-        print0("="*80)
-        tokens_per_step = args.device_batch_size * sequence_len * ddp_world_size
+        print("\n" + "="*80)
+        print("BPB Evaluation")
+        print("="*80)
+        tokens_per_step = args.device_batch_size * sequence_len
         if args.split_tokens % tokens_per_step != 0:
             # Adjust to nearest multiple
             args.split_tokens = (args.split_tokens // tokens_per_step) * tokens_per_step
-            print0(f"Adjusted split_tokens to {args.split_tokens} (must be divisible by {tokens_per_step})")
+            print(f"Adjusted split_tokens to {args.split_tokens} (must be divisible by {tokens_per_step})")
         steps = args.split_tokens // tokens_per_step
 
         for split_name in ["train", "val"]:
-            loader = tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, sequence_len, split_name, device=device)
+            loader = tokenizing_data_loader_bos_bestfit(tokenizer, args.device_batch_size, sequence_len, split_name, device=device)
             bpb = evaluate_bpb(model, loader, steps, token_bytes)
             bpb_results[split_name] = bpb
-            print0(f"{split_name} bpb: {bpb:.6f}")
+            print(f"{split_name} bpb: {bpb:.6f}")
 
     # --- CORE evaluation ---
     if 'core' in eval_modes:
-        print0("\n" + "="*80)
-        print0("CORE Evaluation")
-        print0("="*80)
+        print("\n" + "="*80)
+        print("CORE Evaluation")
+        print("="*80)
         core_results = evaluate_core(model, tokenizer, device, max_per_task=args.max_per_task)
 
         # Write CSV output
-        if ddp_rank == 0:
-            base_dir = get_base_dir()
-            output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
-            os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
-            with open(output_csv_path, 'w', encoding='utf-8', newline='') as f:
-                f.write(f"{'Task':<35}, {'Accuracy':<10}, {'Centered':<10}\n")
-                for label in core_results["results"]:
-                    acc = core_results["results"][label]
-                    centered = core_results["centered_results"][label]
-                    f.write(f"{label:<35}, {acc:<10.6f}, {centered:<10.6f}\n")
-                f.write(f"{'CORE':<35}, {'':<10}, {core_results['core_metric']:<10.6f}\n")
-            print0(f"\nResults written to: {output_csv_path}")
-            print0(f"CORE metric: {core_results['core_metric']:.4f}")
-
-    compute_cleanup()
+        base_dir = get_base_dir()
+        output_csv_path = os.path.join(base_dir, "base_eval", f"{model_slug}.csv")
+        os.makedirs(os.path.dirname(output_csv_path), exist_ok=True)
+        with open(output_csv_path, 'w', encoding='utf-8', newline='') as f:
+            f.write(f"{'Task':<35}, {'Accuracy':<10}, {'Centered':<10}\n")
+            for label in core_results["results"]:
+                acc = core_results["results"][label]
+                centered = core_results["centered_results"][label]
+                f.write(f"{label:<35}, {acc:<10.6f}, {centered:<10.6f}\n")
+            f.write(f"{'CORE':<35}, {'':<10}, {core_results['core_metric']:<10.6f}\n")
+        print(f"\nResults written to: {output_csv_path}")
+        print(f"CORE metric: {core_results['core_metric']:.4f}")
 
 
 if __name__ == "__main__":

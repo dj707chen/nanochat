@@ -34,7 +34,7 @@ This tutorial teaches how a GPT-style Transformer works by reading, running, and
 nanochat/
 ├── nanochat/
 │   ├── gpt.py                 ← THE Transformer model (~550 lines). Most of this tutorial is about this file.
-│   ├── flash_attention.py     ← the attention kernel call (on a Mac: PyTorch's scaled_dot_product_attention)
+│   ├── attention.py           ← PyTorch scaled dot-product attention
 │   ├── engine.py              ← fast inference: KV cache + sampling loop
 │   ├── tokenizer.py           ← text ⇄ token ids (byte-pair encoding)
 │   ├── dataloader.py          ← packs tokenized text into (input, target) batches
@@ -46,9 +46,9 @@ nanochat/
 │   ├── base_eval.py           ← evaluate the base model
 │   ├── chat_sft.py            ← fine-tune into a chat assistant
 │   └── chat_cli.py            ← chat with the model in the terminal
-├── runs/runcpu.sh             ← the whole pipeline, sized for a laptop
+├── runs/runmac.sh             ← the whole pipeline, sized for a laptop
 ├── tests/                     ← pytest unit tests
-└── tutorial/
+└── tutorials/tutorial_ant/
     ├── README.md              ← this file
     └── explore_attention.py   ← runnable experiments that go with Parts 4 and 5
 ```
@@ -59,7 +59,7 @@ nanochat/
 
 ### 1.1 What you need
 
-- A Mac with Apple Silicon (M1 or newer): Apple menu → About This Mac → Chip. Intel Macs work on the CPU only, and much more slowly.
+- A Mac with Apple Silicon (M1 or newer): Apple menu → About This Mac → Chip. Run native arm64 Python outside Rosetta.
 - A recent macOS. PyTorch's GPU backend for Apple chips, **MPS** (Metal Performance Shaders), needs macOS 12.3 or newer.
 - 16 GB of RAM is comfortable (8 GB works with a smaller `--device-batch-size`), and about **4 GB of free disk** for data and checkpoints.
 - Network access to github.com, huggingface.co (all of nanochat's datasets are hosted there) and Amazon S3 (one evaluation bundle).
@@ -80,20 +80,18 @@ uv --version
 ### 1.3 Get the code and create the environment
 
 ```bash
-mkdir -p ~/AI && cd ~/AI
-git clone https://github.com/karpathy/nanochat.git
-cd nanochat
-uv sync --extra cpu
+# Start in this repository on the macOnly branch
+cd ~/AI/nanochat
+uv sync --locked
 source .venv/bin/activate
 python -c "import torch; print(torch.__version__, '| MPS available:', torch.backends.mps.is_available())"
 ```
 
 You should see `2.9.1 | MPS available: True`.
 
-- `--extra cpu` selects the PyTorch build for machines without an NVIDIA GPU. On Apple Silicon that build includes the MPS backend, so despite the name your training runs on the Mac's GPU. (`--extra gpu` is for NVIDIA CUDA machines.)
+- The Apple silicon build of PyTorch includes MPS. Model commands default to the Apple GPU.
 - `source .venv/bin/activate` makes `python` mean the project's interpreter in this terminal. Do it in every new terminal (the editor does it for you, see below); `deactivate` undoes it.
-- Optional developer tools (pytest, matplotlib, a Jupyter kernel): `uv sync --extra cpu --group dev`. uv makes the environment match exactly the flags you pass, so keep passing the same flags; running `uv sync --extra cpu` later without `--group dev` uninstalls those tools again.
-- Don't be surprised if `git status` now lists `uv.lock` as modified. The committed lockfile was created with a setting from the author's machine ("exclude packages newer than 7 days"), so uv re-resolves it to newer versions. It's harmless. To get exactly the author's versions instead, restore the file with `git checkout uv.lock` and run `uv sync --extra cpu --frozen`, which installs from the lockfile as-is.
+- For pytest, matplotlib and the Jupyter kernel, use `uv sync --locked --group dev`.
 
 ### 1.4 VS Code
 
@@ -126,13 +124,13 @@ You should see `2.9.1 | MPS available: True`.
          "name": "Tutorial: explore_attention",
          "type": "debugpy",
          "request": "launch",
-         "module": "tutorial.explore_attention",
+         "module": "tutorials.tutorial_ant.explore_attention",
          "cwd": "${workspaceFolder}",
          "console": "integratedTerminal",
          "justMyCode": false
        },
        {
-         "name": "Debug: tiny base_train on CPU (no torch.compile)",
+         "name": "Debug: tiny base_train on CPU",
          "type": "debugpy",
          "request": "launch",
          "module": "scripts.base_train",
@@ -143,7 +141,6 @@ You should see `2.9.1 | MPS available: True`.
            "--eval-every=-1", "--core-metric-every=-1", "--sample-every=-1",
            "--num-iterations=3", "--model-tag=debug"
          ],
-         "env": { "TORCH_COMPILE_DISABLE": "1" },
          "console": "integratedTerminal",
          "justMyCode": false
        },
@@ -163,17 +160,17 @@ You should see `2.9.1 | MPS available: True`.
    Why these settings:
    - `"module"` plus `"cwd"` reproduce `python -m …` from the repo root.
    - `"justMyCode": false` lets you step into PyTorch's own source, for example `torch/nn/modules/linear.py`.
-   - `TORCH_COMPILE_DISABLE=1`: normal training runs the model through `torch.compile`, which traces your Python once and then executes generated kernels, so breakpoints inside the model stop firing. Disabling compilation runs plain Python ("eager mode"), and breakpoints work. Use it together with `--device-type=cpu`: nanochat's fused optimizer step relies on `torch.compile` when tensors live on the MPS GPU and fails in eager mode there.
+   - The model and optimizer run eagerly, so breakpoints work on MPS and CPU.
    - The tiny `base_train` configuration needs the tokenizer and data from Part 2 (steps 1 and 2). It runs 3 steps in a few seconds and writes a throw-away checkpoint to `~/.cache/nanochat/base_checkpoints/debug/`. Delete that folder when you're done: if it's the only base model present, later scripts would load it.
    - `explore_attention` needs no data and runs the model eagerly, so it is the easiest way to stop inside `CausalSelfAttention.forward`.
 
-9. **Use the debugger to read code.** Open `nanochat/gpt.py` and click in the gutter left of line 89 (`q = self.c_q(x).view(...)`) to set a red breakpoint. Open Run and Debug (⇧⌘D), pick **Tutorial: explore_attention**, and press F5. When execution stops:
+9. **Use the debugger to read code.** Open `nanochat/gpt.py` and click in the gutter left of line 87 (`q = self.c_q(x).view(...)`) to set a red breakpoint. Open Run and Debug (⇧⌘D), pick **Tutorial: explore_attention**, and press F5. When execution stops:
    - the **Variables** pane shows `x`, `B`, `T`, `C`, and hovering over a variable shows its value;
    - the **Debug Console** evaluates expressions such as `x.shape`, `self.n_head`, `self.c_q.weight.shape`;
    - F10 steps over a line, F11 steps into a function, ⇧F11 steps out, F5 continues;
    - the **Call Stack** shows how you got here: `CausalSelfAttention.forward` ← `Block.forward` ← `GPT.forward`.
 
-10. **Navigation shortcuts** worth learning now: F12 go to definition (try it on `flash_attn.flash_attn_func`), ⌥F12 peek definition, ⇧F12 find all references, ⇧⌘O jump to a symbol in the current file, ⌘P open a file by name, ⌃- go back.
+10. **Navigation shortcuts** worth learning now: F12 go to definition (try it on `attention.causal_attention`), ⌥F12 peek definition, ⇧F12 find all references, ⇧⌘O jump to a symbol in the current file, ⌘P open a file by name, ⌃- go back.
 
 11. **Interactive exploration** (optional, needs `--group dev` and the Jupyter extension). In any `.py` file, lines starting with `# %%` become runnable cells (click "Run Cell" to send them to the Interactive Window):
 
@@ -198,13 +195,13 @@ Grok Build is the editor previously called Cursor, which is built on VS Code. Ev
 2. **Shell command:** ⇧⌘P, type `shell command`, and run the **Install … command in PATH** entry. The app ships `cursor` and `grok-build` launchers (in `Grok Build.app/Contents/Resources/app/bin/`). If you installed the `cursor` command back when the app was called Cursor, `/usr/local/bin/cursor` may still point at the old `/Applications/Cursor.app` and fail with "command not found"; re-run the install. `open -a "Grok Build" ~/AI/nanochat` always works.
 3. **Extensions** come from Grok Build's own marketplace. Install **Python** (`ms-python.python`) and **Python Debugger** (`ms-python.debugpy`). Microsoft's Pylance only runs in Microsoft's VS Code, so Grok Build ships its own Pyright-based language server (**Cursor Pyright**, `anysphere.cursorpyright`) for autocomplete and go-to-definition; accept it if prompted.
 4. **Interpreter:** same as VS Code, ⇧⌘P → **Python: Select Interpreter** → `./.venv/bin/python`.
-5. **Use the AI as a tutor, not an oracle.** Select a few lines, for example the body of `CausalSelfAttention.forward`, add them to the chat, and ask specific questions: *"For B=1, T=12, n_head=6, head_dim=64, what is the shape of every tensor on these lines?"* Then check the answer with a breakpoint. Asking for a small experiment, like the ones in `tutorial/explore_attention.py`, teaches more than asking for an explanation.
+5. **Use the AI as a tutor, not an oracle.** Select a few lines, for example the body of `CausalSelfAttention.forward`, add them to the chat, and ask specific questions: *"For B=1, T=12, n_head=6, head_dim=64, what is the shape of every tensor on these lines?"* Then check the answer with a breakpoint. Asking for a small experiment, like the ones in `tutorials/tutorial_ant/explore_attention.py`, teaches more than asking for an explanation.
 6. **Run long training jobs in your own terminal**, not through an AI agent. Agent commands may run in a sandbox that hides the Mac's GPU; inside such a sandbox `torch.backends.mps.is_available()` returns `False`.
 
 ### 1.6 Sanity check
 
 ```bash
-python -m tutorial.explore_attention
+python -m tutorials.tutorial_ant.explore_attention
 ```
 
 This takes a couple of seconds on the CPU, needs no data or downloads, and prints four numbered sections. If it does, your environment works. Part 4 explains the output.
@@ -239,27 +236,19 @@ Everything is written to `~/.cache/nanochat` (set the `NANOCHAT_BASE_DIR` enviro
 
 ### 2.2 What to expect on a Mac
 
-The laptop configuration from `runs/runcpu.sh` trains a model with 6 layers, a width of 384 and 73.5 million parameters, about two-thirds of which sit in embedding lookup tables. Timings:
+The laptop configuration from `runs/runmac.sh` trains a model with 6 layers, a width of 384 and 73.5 million parameters, about two-thirds of which sit in embedding lookup tables. Timings:
 
-| stage | work | M3 Pro | M3 Max (from `runcpu.sh`) |
-|---|---|---|---|
-| tokenizer | 2 billion characters | about a minute (estimated) | ~34 s |
-| pretraining | 5,000 steps × 16,384 tokens | 0.87 s per step (measured): ~80–90 min with evaluations | ~30 min |
-| SFT | 1,500 steps | ~25 min of training plus evaluations (estimated) | ~10 min |
-
-The first training step takes about 12 seconds because `torch.compile` compiles the model. After 10 steps the log shows an ETA.
-
-**Expect a toddler, not ChatGPT.** The GPT-2-grade "speedrun" on 8 H100 GPUs uses about 4×10¹⁹ floating-point operations. The Mac run uses about 1.3×10¹⁶ (5,000 steps × 16,384 tokens × 1.5×10⁸ operations per token), roughly 3,000 times less. The model will write English-looking text, know a few facts, and make up many more.
+The recipe runs 5,000 pretraining updates and 1,500 supervised fine-tuning updates. The trainer estimates the time remaining after the first ten pretraining steps. Expect simple responses and factual mistakes from a model this small.
 
 **Disk:** ~0.8 GB of pretraining shards, ~1.1 GB of SFT datasets, 26 MB of evaluation data, and ~0.85 GB per saved checkpoint (0.29 GB of weights plus 0.55 GB of optimizer state).
 
 ### 2.3 Option A: everything in one command
 
 ```bash
-caffeinate -i bash runs/runcpu.sh 2>&1 | tee runcpu.log
+caffeinate -i bash runs/runmac.sh 2>&1 | tee runmac.log
 ```
 
-`caffeinate -i` keeps the Mac awake until the command finishes (keep it plugged in with the lid open); `tee` shows the output and also saves it to `runcpu.log`. To keep the run alive even if you close the terminal or the editor, start it with `nohup caffeinate -i bash runs/runcpu.sh > runcpu.log 2>&1 &` and follow along with `tail -f runcpu.log`.
+`caffeinate -i` keeps the Mac awake until the command finishes (keep it plugged in with the lid open); `tee` shows the output and also saves it to `runmac.log`. To keep the run alive even if you close the terminal or the editor, start it with `nohup caffeinate -i bash runs/runmac.sh > runmac.log 2>&1 &` and follow along with `tail -f runmac.log`.
 
 ### 2.4 Option B: step by step (recommended the first time)
 
@@ -316,7 +305,7 @@ caffeinate -i python -m scripts.base_train \
 |---|---|---|
 | `--depth=6` | number of Transformer blocks; it also sets the width, `n_embd = depth × 64 = 384` | `n_layer`, `n_embd` |
 | `--head-dim=64` | size of one attention head, so `n_head = 384 / 64 = 6` | multi-head attention |
-| `--window-pattern=L` | every layer sees the whole context. The default `SSSL` uses sliding windows, which PyTorch's fallback attention on a Mac can't do efficiently | attention span |
+| `--window-pattern=L` | Every layer sees the whole context. This is the default for pretraining on this branch. | attention span |
 | `--max-seq-len=512` | context length *T*: tokens per training row | context window |
 | `--device-batch-size=32` | rows per forward/backward pass (*B*) | batch |
 | `--total-batch-size=16384` | tokens per optimizer step. 32 × 512 = 16,384, so each step is one pass. With a smaller `--device-batch-size`, gradients are accumulated over several passes and the math stays the same | batch |
@@ -329,17 +318,17 @@ caffeinate -i python -m scripts.base_train \
 A log line from a test run on the M3 Pro:
 
 ```
-step 00030/00040 (75.00%) | loss: 7.959939 | lrm: 0.78 | dt: 877.81ms | tok/sec: 18,664 | bf16_mfu: 0.00 | epoch: 1 pq: 0 rg: 2 | total time: 0.29m | eta: 0.1m
+step 00030/00040 (75.00%) | loss: 7.959939 | lrm: 0.78 | dt: 877.81ms | tok/sec: 18,664 | epoch: 1 pq: 0 rg: 2 | total time: 0.29m | eta: 0.1m
 ```
 
 - `loss` is the training cross-entropy, smoothed. At step 0 it is about 10.40 = ln 32,768: the untrained model spreads its bet evenly over all 32,768 tokens. Watching it fall is watching the model learn.
 - `lrm` is the learning-rate multiplier: linear warm-up over 40 steps, constant, then a linear decay to 5% over the last 65% of training.
-- `dt` and `tok/sec` measure speed. `bf16_mfu` (hardware utilization) is only computed on NVIDIA GPUs and reads 0 on a Mac. The same goes for "Peak memory usage: 0.00MiB" at the end.
+- `dt` and `tok/sec` measure speed. The final MPS memory reading shows how much space tensors occupy when training ends.
 - `epoch`, `pq`, `rg` give the position in the data: the pass number, the Parquet file, and the row group.
 - `Validation bpb` lines report **bits per byte** on held-out text, the main quality metric (lower is better). It divides the loss by the number of bytes of text, so it doesn't depend on the tokenizer's vocabulary size.
 - Sample lines start as random tokens, become English-looking text, and with luck end up as "The capital of France is Paris".
 
-Watch memory in Activity Monitor (Memory tab, and Window → GPU History). If memory pressure turns yellow or red, use `--device-batch-size=16` or `8`. The README also reports ~25% less memory with `NANOCHAT_DTYPE=bfloat16` on recent macOS.
+Watch memory pressure in Activity Monitor. Use `--device-batch-size=4` as in the Mac recipe, or reduce it to 2 or 1 if necessary.
 
 **Step 4: evaluate the base model.**
 
@@ -353,12 +342,11 @@ This prints sample continuations, the training and validation bits per byte, and
 
 ```bash
 python - <<'EOF'
-import torch
-from nanochat.common import autodetect_device_type
+from nanochat.common import compute_init
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 
-device = torch.device(autodetect_device_type())      # "mps" on Apple Silicon
+device = compute_init()      # "mps" on Apple Silicon
 model, tokenizer, meta = load_model("base", device, phase="eval")
 engine = Engine(model, tokenizer)
 prompt = tokenizer.encode("The capital of France is", prepend=tokenizer.get_bos_token_id())
@@ -393,18 +381,18 @@ python -m scripts.chat_cli -p "What is the capital of France?"   # one question,
 python -m scripts.chat_cli -t 0.2 -k 10                          # lower temperature and top-k: more conservative
 ```
 
-The `runcpu.sh` comments set expectations: "The model should be able to say that it is Paris. It might even know that the color of the sky is blue. Sometimes the model likes it if you first say Hi before you ask it questions."
+The `runmac.sh` comments set expectations: "The model should be able to say that it is Paris. It might even know that the color of the sky is blue. Sometimes the model likes it if you first say Hi before you ask it questions."
 
 Under the hood, the conversation becomes tokens, and `Engine.generate` runs the whole prompt through the model once (*prefill*), filling the KV cache. It then produces one token per forward pass (*decode*), reusing the cached keys and values, and stops at `<|assistant_end|>` or after 256 tokens.
 
 ### 2.5 Run the unit tests (optional)
 
 ```bash
-uv sync --extra cpu --group dev
-python -m pytest tests/test_attention_fallback.py tests/test_engine.py -v
+uv sync --locked --group dev
+python -m pytest tests/test_attention.py tests/test_engine.py -v
 ```
 
-On a Mac, 13 tests pass and 10 are skipped (they compare against Flash Attention 3, which needs an NVIDIA GPU). The editor's Testing panel (beaker icon) shows the same tests.
+These tests exercise MPS attention, gradients, the KV cache and sampling. The editor’s Testing panel shows the same tests.
 
 ### 2.6 Clean up
 
@@ -541,7 +529,7 @@ The query of "it" is [2, 0] ("where's a noun?") and d = 2:
 | sat | 0 | 0.000 | 1.00 | 1.00 / 22.03 = **0.045** |
 | it | 2 | 1.414 | 4.11 | 4.11 / 22.03 = **0.187** |
 
-The output for "it" is 0.768 · v_cat + 0.045 · v_sat + 0.187 · v_it = [0.77, 0.05, 0.19]: mostly "cat". Section 1 of `python -m tutorial.explore_attention` prints exactly this table.
+The output for "it" is 0.768 · v_cat + 0.045 · v_sat + 0.187 · v_it = [0.77, 0.05, 0.19]: mostly "cat". Section 1 of `python -m tutorials.tutorial_ant.explore_attention` prints exactly this table.
 
 ### 4.5 The same thing with matrices
 
@@ -589,7 +577,7 @@ nanochat goes further with **QK-norm**: it RMS-normalizes every query and key, s
 
 One attention pattern per token is limiting: " it" may need its antecedent, the previous word and the verb all at once. So the C = 384 dimensions are split into H = 6 *heads* of D = 64 dimensions each. Each head has its own slice of W_q, W_k and W_v, computes its own T × T attention matrix, and returns its own 64-dimensional result. The six results are concatenated back into 384 numbers and mixed by an output matrix (`c_proj`, usually written W_o).
 
-Researchers who inspect trained models find specialized heads: *previous-token heads* that always look one step back; *induction heads* that find the previous occurrence of the current token and copy what followed it; heads that track brackets, quotes or syntax. Many heads also park unused attention on the first token, `<|bos|>`, an "attention sink" that acts as a do-nothing default. Once you have trained a model, look for these with `python -m tutorial.explore_attention --source base`.
+Researchers who inspect trained models find specialized heads: *previous-token heads* that always look one step back; *induction heads* that find the previous occurrence of the current token and copy what followed it; heads that track brackets, quotes or syntax. Many heads also park unused attention on the first token, `<|bos|>`, an "attention sink" that acts as a do-nothing default. Once you have trained a model, look for these with `python -m tutorials.tutorial_ant.explore_attention --source base`.
 
 In code, splitting into heads costs nothing. It's a reshape: `.view(B, T, n_head, head_dim)`.
 
@@ -623,24 +611,24 @@ The whole model is in `nanochat/gpt.py`. The shapes below use the Mac configurat
 
 | concept | code | location |
 |---|---|---|
-| hyperparameters | `GPTConfig` | [gpt.py L28–39](../nanochat/gpt.py#L28-L39) |
-| RMSNorm | `norm()` | [gpt.py L42–43](../nanochat/gpt.py#L42-L43) |
-| linear layer (mixed precision) | `Linear` | [gpt.py L45–50](../nanochat/gpt.py#L45-L50) |
-| rotary position embedding | `apply_rotary_emb`, `_precompute_rotary_embeddings` | [gpt.py L57–65](../nanochat/gpt.py#L57-L65), [L270–285](../nanochat/gpt.py#L270-L285) |
-| self-attention | `CausalSelfAttention` | [gpt.py L67–128](../nanochat/gpt.py#L67-L128) |
-| ↳ Q, K, V projections and head split | `c_q`, `c_k`, `c_v`, `.view(B, T, H, D)` | [gpt.py L77–79](../nanochat/gpt.py#L77-L79), [L89–91](../nanochat/gpt.py#L89-L91) |
-| ↳ QK-norm | `norm(q), norm(k)`, `* 1.2` | [gpt.py L102–104](../nanochat/gpt.py#L102-L104) |
-| ↳ softmax(QKᵀ/√d)·V with causal mask | `flash_attn.flash_attn_func(..., causal=True)` | [gpt.py L108–110](../nanochat/gpt.py#L108-L110); Mac fallback in [flash_attention.py L77–136](../nanochat/flash_attention.py#L77-L136) |
-| ↳ merge heads, output projection W_o | `.view(B, T, -1)`, `c_proj` | [gpt.py L125–127](../nanochat/gpt.py#L125-L127) |
-| feed-forward network | `MLP` | [gpt.py L131–141](../nanochat/gpt.py#L131-L141) |
-| Transformer block (pre-norm, residual) | `Block` | [gpt.py L144–153](../nanochat/gpt.py#L144-L153) |
-| token embedding, block stack, output head | `GPT.__init__` | [gpt.py L173–177](../nanochat/gpt.py#L173-L177) |
-| weight initialization | `init_weights` | [gpt.py L203–268](../nanochat/gpt.py#L203-L268) |
-| full forward pass, logits, loss | `GPT.forward` | [gpt.py L459–524](../nanochat/gpt.py#L459-L524) |
-| naive generation | `GPT.generate` | [gpt.py L526–555](../nanochat/gpt.py#L526-L555) |
-| KV cache, sampling, chat generation | `KVCache`, `sample_next_token`, `Engine.generate` | [engine.py L82–275](../nanochat/engine.py#L82-L275) |
-| targets = inputs shifted by one | `row_buffer[:, :-1]`, `row_buffer[:, 1:]` | [dataloader.py L154–155](../nanochat/dataloader.py#L154-L155) |
-| training step | forward, backward, optimizer | [base_train.py L505–540](../scripts/base_train.py#L505-L540) |
+| hyperparameters | `GPTConfig` | [gpt.py L26–37](../../nanochat/gpt.py#L26-L37) |
+| RMSNorm | `norm()` | [gpt.py L40–41](../../nanochat/gpt.py#L40-L41) |
+| linear layer (mixed precision) | `Linear` | [gpt.py L43–48](../../nanochat/gpt.py#L43-L48) |
+| rotary position embedding | `apply_rotary_emb`, `_precompute_rotary_embeddings` | [gpt.py L55–63](../../nanochat/gpt.py#L55-L63), [L252–267](../../nanochat/gpt.py#L252-L267) |
+| self-attention | `CausalSelfAttention` | [gpt.py L65–111](../../nanochat/gpt.py#L65-L111) |
+| ↳ Q, K, V projections and head split | `c_q`, `c_k`, `c_v`, `.view(B, T, H, D)` | [gpt.py L75–77](../../nanochat/gpt.py#L75-L77), [L89–91](../../nanochat/gpt.py#L89-L91) |
+| ↳ QK-norm | `norm(q), norm(k)`, `* 1.2` | [gpt.py L100–102](../../nanochat/gpt.py#L100-L102) |
+| ↳ softmax(QKᵀ/√d)·V with causal mask | `attention.causal_attention(q, k, v, window_size)` | [attention.py](../../nanochat/attention.py) |
+| ↳ merge heads, output projection W_o | `.view(B, T, -1)`, `c_proj` | [gpt.py L108–110](../../nanochat/gpt.py#L108-L110) |
+| feed-forward network | `MLP` | [gpt.py L114–124](../../nanochat/gpt.py#L114-L124) |
+| Transformer block (pre-norm, residual) | `Block` | [gpt.py L127–136](../../nanochat/gpt.py#L127-L136) |
+| token embedding, block stack, output head | `GPT.__init__` | [gpt.py L155–159](../../nanochat/gpt.py#L155-L159) |
+| weight initialization | `init_weights` | [gpt.py L186–250](../../nanochat/gpt.py#L186-L250) |
+| full forward pass, logits, loss | `GPT.forward` | [gpt.py L429–494](../../nanochat/gpt.py#L429-L494) |
+| naive generation | `GPT.generate` | [gpt.py L497–525](../../nanochat/gpt.py#L497-L525) |
+| KV cache, sampling, chat generation | `KVCache`, `sample_next_token`, `Engine.generate` | [engine.py L82–275](../../nanochat/engine.py#L82-L275) |
+| targets = inputs shifted by one | `row_buffer[:, :-1]`, `row_buffer[:, 1:]` | [dataloader.py L119–120](../../nanochat/dataloader.py#L119-L120) |
+| training step | forward, backward, optimizer | [base_train.py L367–396](../../scripts/base_train.py#L367-L396) |
 
 ### 5.2 The skeleton
 
@@ -684,7 +672,7 @@ class GPTConfig:
     window_pattern: str = "SSSL"
 ```
 
-(Comments rewritten for this tutorial.) `scripts/base_train.py` fills it in from `--depth` in `build_model_meta` ([L129–143](../scripts/base_train.py#L129-L143)): `n_embd = depth × aspect_ratio` (64), rounded up to a multiple of `--head-dim`, and `n_head = n_embd / head_dim`. For `--depth=6 --head-dim=64` that gives n_embd = 384 and n_head = n_kv_head = 6.
+(Comments rewritten for this tutorial.) `scripts/base_train.py` fills it in from `--depth` in `build_model_meta` ([L85–99](../../scripts/base_train.py#L85-L99)): `n_embd = depth × aspect_ratio` (64), rounded up to a multiple of `--head-dim`, and `n_head = n_embd / head_dim`. For `--depth=6 --head-dim=64` that gives n_embd = 384 and n_head = n_kv_head = 6.
 
 ### 5.4 `GPT.__init__`: the parts list
 
@@ -700,11 +688,11 @@ self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)             
 - The vocabulary is padded to a multiple of 64 for efficiency (32,768 already is one); the extra logits are sliced off in `forward`.
 - `wte` and `lm_head` are separate matrices ("untied"). GPT-2 used one matrix for both.
 - The rest of `__init__` creates nanochat's refinements (section 5.12) and precomputes the RoPE tables as *buffers*: tensors that move with the model but aren't trained.
-- **The meta device.** The training script builds the model under `torch.device("meta")`, which records shapes and dtypes but allocates no memory. `model.to_empty(device=...)` then allocates real, uninitialized storage, and `init_weights()` fills it ([base_train.py L145–151](../scripts/base_train.py#L145-L151)). That's why the docstring warns against real computation inside `__init__`.
+- **The meta device.** The training script builds the model under `torch.device("meta")`, which records shapes and dtypes but allocates no memory. `model.to_empty(device=...)` then allocates real, uninitialized storage, and `init_weights()` fills it ([base_train.py L145–151](../../scripts/base_train.py#L145-L151)). That's why the docstring warns against real computation inside `__init__`.
 
 ### 5.5 `GPT.forward`, step by step
 
-Lightly condensed from L459–524, with shapes added:
+Lightly condensed from L429–494, with shapes added:
 
 ```python
 B, T = idx.size()                                              # (32, 512)
@@ -750,7 +738,7 @@ The whole Transformer block in two lines. The sub-layers see a normalized copy; 
 
 ### 5.7 `CausalSelfAttention`: Q, K and V in the flesh
 
-The constructor (L68–82), with sizes for the Mac model:
+The constructor (L66–80), with sizes for the Mac model:
 
 ```python
 self.head_dim = self.n_embd // self.n_head                                    # D = 384 / 6 = 64
@@ -762,7 +750,7 @@ self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)                   # W
 
 One matrix per role holds all the heads side by side: head *h* owns output columns 64·h through 64·h + 63.
 
-The forward pass (L84–128), annotated:
+The forward pass (L82–111), annotated:
 
 ```python
 B, T, C = x.size()                                                    # (32, 512, 384)
@@ -775,36 +763,21 @@ q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)   # position
 q, k = norm(q), norm(k)                                               # QK-norm (4.6)
 q = q * 1.2
 k = k * 1.2
-if kv_cache is None:                                                  # training / full pass
-    y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)   # (32, 512, 6, 64)
-else:                                                                 # generation with a cache (5.11)
-    ...
+if kv_cache is not None:
+    k, v = kv_cache.append(self.layer_idx, k, v)
+y = attention.causal_attention(q, k, v, window_size)                   # (32, 512, 6, 64)
 y = y.contiguous().view(B, T, -1)                                     # concatenate the heads: (32, 512, 384)
 y = self.c_proj(y)                                                    # mix the heads: W_o
 return y
 ```
 
-Mapping to Part 4: lines 89–91 are q = x·W_q, k = x·W_k, v = x·W_v, plus the split into heads; line 110 is softmax(QKᵀ/√D + mask)·V for all heads at once; lines 126–127 concatenate the heads and apply W_o. `.view()` reinterprets the same memory with a new shape, without copying: the last dimension of 384 is read as 6 × 64.
+Mapping to Part 4: lines 87–89 are q = x·W_q, k = x·W_k, v = x·W_v, plus the split into heads; line 106 is softmax(QKᵀ/√D + mask)·V for all heads at once; lines 109–110 concatenate the heads and apply W_o. `.view()` reinterprets the same memory with a new shape, without copying: the last dimension of 384 is read as 6 × 64.
 
-**What happens inside `flash_attn_func` on a Mac.** `nanochat/flash_attention.py` uses Flash Attention 3, a fused CUDA kernel, on supported NVIDIA GPUs, and falls back to PyTorch's `F.scaled_dot_product_attention` (SDPA) everywhere else, including your Mac:
-
-```python
-def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
-    if USE_FA3:
-        return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
-    q = q.transpose(1, 2)            # (B, T, H, D) → (B, H, T, D): SDPA wants heads before time
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
-    enable_gqa = q.size(1) != k.size(1)
-    y = _sdpa_attention(q, k, v, window_size, enable_gqa)
-    return y.transpose(1, 2)         # back to (B, T, H, D)
-```
-
-(Docstring and comments trimmed.) `_sdpa_attention` calls `F.scaled_dot_product_attention(q, k, v, is_causal=True)` for ordinary causal attention, and builds an explicit boolean mask for sliding windows and for chunked inference. The default scale is 1/√D. The tutorial script's `attention_by_hand` writes the formula out with `einsum` and checks it against this call.
+**Inside [`causal_attention`](../../nanochat/attention.py).** The function transposes Q, K and V from `(B, T, H, D)` to `(B, H, T, D)`. For full-context training it calls `F.scaled_dot_product_attention` with `is_causal=True`. For sliding windows and cached chunks it builds a boolean mask. Single-token decoding can simply slice the cache. The default scale is 1/√D. The tutorial’s `attention_by_hand` writes the formula out with `einsum` and checks it against this call.
 
 ### 5.8 Rotary position embeddings (RoPE)
 
-Excerpted from L270–285 and L57–65:
+Excerpted from L252–267 and L55–63:
 
 ```python
 def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
@@ -832,7 +805,7 @@ Design notes:
 
 - RoPE touches only q and k, never v, and nothing is added to the embeddings. GPT-2 instead learned a separate table of position vectors and added it to the token embeddings.
 - `rotary_seq_len = 10 × sequence_len` precomputes more positions than training ever uses; during cached generation, `T0` offsets the angles to the current position.
-- The comment at L58–59 notes that nanochat rotates by −θ, the transpose of the textbook convention. That changes nothing, because only relative angles matter.
+- The comment at L56–57 notes that nanochat rotates by −θ, the transpose of the textbook convention. That changes nothing, because only relative angles matter.
 - Rotations preserve length, so applying QK-norm after RoPE gives the same result as applying it before.
 
 ### 5.9 `MLP`
@@ -862,11 +835,11 @@ class Linear(nn.Linear):
 ```
 
 - This RMSNorm has no learnable gain, so it is a plain function rather than a module. LayerNorm (used by GPT-2) also subtracts the mean and has a learnable scale and bias.
-- `Linear` computes x·Wᵀ with no bias. Casting the weight to the activation's dtype implements mixed precision: weights are stored in fp32 for the optimizer while matrix multiplications run in bf16 on modern NVIDIA GPUs. On a Mac everything is fp32 by default, so the cast does nothing.
+- `Linear` computes x·Wᵀ with no bias. It casts the weight to the activation dtype during the forward pass. With the default float32 precision the cast does nothing.
 
 ### 5.11 Inference: `generate`, `Engine` and `KVCache`
 
-`GPT.generate` (L526–555) is the simplest possible sampler. Lightly condensed:
+`GPT.generate` (L497–525) is the simplest possible sampler. Lightly condensed:
 
 ```python
 for _ in range(max_tokens):
@@ -888,11 +861,11 @@ It is correct, but generating the n-th token costs a full pass over n tokens.
 
 `Engine.generate` in `nanochat/engine.py`, used by `chat_cli` and the evaluations, does it properly:
 
-1. **Prefill.** Run the whole prompt once with a fresh `KVCache`; each layer's attention writes its k and v into the cache (`flash_attn_with_kvcache`, gpt.py L111–123).
+1. **Prefill.** Run the whole prompt once with a fresh `KVCache`; each layer's attention writes its k and v into the cache (`KVCache.append`, engine.py L113–121).
 2. **Decode.** Feed only the newly sampled token (T = 1). RoPE uses `T0 = kv_cache.get_pos()`, so the new token gets the right angle; its query attends over every cached key; after the last layer, `kv_cache.advance(T)` moves the position forward.
 3. **Tool use.** When the model writes `<|python_start|> … <|python_end|>`, the engine evaluates the expression with a tiny calculator and forces the result back into the token stream between `<|output_start|>` and `<|output_end|>`.
 
-The cache holds keys and values in tensors of shape (n_layer, B, T_max, n_kv_head, D) ([engine.py L82–137](../nanochat/engine.py#L82-L137)). `sample_next_token` (engine.py L140–156) implements temperature and top-k sampling.
+The cache holds keys and values in tensors of shape (n_layer, B, T_max, n_kv_head, D) ([engine.py L82–137](../../nanochat/engine.py#L82-L137)). `sample_next_token` (engine.py L145–160) implements temperature and top-k sampling.
 
 ### 5.12 nanochat's refinements (skip these on a first read)
 
@@ -900,22 +873,22 @@ Modern tricks layered on top of the textbook design; each takes a few lines.
 
 | refinement | where in gpt.py | what it does |
 |---|---|---|
-| QK-norm, ×1.2 | L102–104 | bounded, stable attention scores (4.6) |
-| logit soft-cap | L511–515 | `15·tanh(logits/15)` keeps logits within (−15, 15) |
-| untied embeddings | L174, L177 | separate input table and output matrix |
-| ReLU² | L139 | MLP activation |
+| QK-norm, ×1.2 | L100–102 | bounded, stable attention scores (4.6) |
+| logit soft-cap | L481–485 | `15·tanh(logits/15)` keeps logits within (−15, 15) |
+| untied embeddings | L156, L159 | separate input table and output matrix |
+| ReLU² | L122 | MLP activation |
 | no biases, no learnable norm parameters | everywhere | fewer parameters, simpler code |
-| sliding windows (`SSSL`) | L287–314 | on GPUs, 3 of every 4 layers attend only to the last quarter of the context (512 of 2,048 tokens); every 4th layer and the last layer see everything. The Mac run uses `L` (full context) everywhere |
-| value embeddings | L192, L93–97 | on alternating layers, a per-token embedding is added to v through a learned gate, giving attention direct access to token identity at every depth |
-| smear | L475–492 | mixes a gated fraction of the previous token's embedding into each position: cheap two-token (bigram) information before any attention happens |
-| `resid_lambdas`, `x0_lambdas` | L182–183, L500 | learned per-layer scalars that rescale the residual stream and blend the initial embedding `x0` back in |
-| backout | L188, L503–507 | subtracts a learned fraction of the mid-network residual stream before the final norm |
-| zero-initialized output projections | L230–232 | the attention and MLP `c_proj` weights start at 0, so every block initially adds nothing and the network starts out as embedding → lm_head. With `lm_head` also initialized tiny (std 0.001), the first predictions are nearly uniform, hence the loss of ≈ ln V at step 0 |
+| sliding windows (`SSSL`) | L269–285 | on GPUs, 3 of every 4 layers attend only to the last quarter of the context (512 of 2,048 tokens); every 4th layer and the last layer see everything. The Mac run uses `L` (full context) everywhere |
+| value embeddings | L174, L91–95 | on alternating layers, a per-token embedding is added to v through a learned gate, giving attention direct access to token identity at every depth |
+| smear | L445–462 | mixes a gated fraction of the previous token's embedding into each position: cheap two-token (bigram) information before any attention happens |
+| `resid_lambdas`, `x0_lambdas` | L164–165, L470 | learned per-layer scalars that rescale the residual stream and blend the initial embedding `x0` back in |
+| backout | L170, L473–477 | subtracts a learned fraction of the mid-network residual stream before the final norm |
+| zero-initialized output projections | L212–214 | the attention and MLP `c_proj` weights start at 0, so every block initially adds nothing and the network starts out as embedding → lm_head. With `lm_head` also initialized tiny (std 0.001), the first predictions are nearly uniform, hence the loss of ≈ ln V at step 0 |
 | Muon optimizer | `nanochat/optim.py` | the 2-D weight matrices in the blocks are updated with Muon (momentum followed by an orthogonalization of the update); embeddings, `lm_head` and scalars use AdamW |
 
 ### 5.13 The training loop
 
-Condensed from base_train.py L505–540:
+Condensed from base_train.py L367–396:
 
 ```python
 for micro_step in range(grad_accum_steps):
@@ -930,7 +903,7 @@ optimizer.step()                          # update the weights
 model.zero_grad(set_to_none=True)         # clear the gradients for the next step
 ```
 
-Every Transformer is trained by some version of these lines. Note the earlier `model = torch.compile(model, dynamic=False)` (L246): it's why breakpoints inside the model don't fire during normal training (section 1.4).
+Set a breakpoint inside `model(x, y)` to step through the forward pass on MPS or CPU.
 
 ### 5.14 nanochat vs. the original Transformer vs. GPT-2
 
@@ -951,9 +924,9 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 
 ## Part 6: Exercises
 
-1. **Predict, then run.** Before running `python -m tutorial.explore_attention`, compute the softmax weights of section 4.4 by hand. Then predict what happens if the query of "it" is [0, 2] instead, and edit `toy_qkv()` to check. *(Answer: the scores become 0, 2.83, 0, and "sat" wins with weight 0.894.)*
+1. **Predict, then run.** Before running `python -m tutorials.tutorial_ant.explore_attention`, compute the softmax weights of section 4.4 by hand. Then predict what happens if the query of "it" is [0, 2] instead, and edit `toy_qkv()` to check. *(Answer: the scores become 0, 2.83, 0, and "sat" wins with weight 0.894.)*
 
-2. **Shapes in the debugger.** Set a breakpoint at gpt.py line 89 and run the **Tutorial: explore_attention** configuration. Write down the shapes of `x`, `q`, `k`, `v`, and of `y` after line 126, and check that C = n_head × head_dim. *(The script's random model has C = 128 and 4 heads of 32, with T = 10.)*
+2. **Shapes in the debugger.** Set a breakpoint at gpt.py line 87 and run the **Tutorial: explore_attention** configuration. Write down the shapes of `x`, `q`, `k`, `v`, and of `y` after line 126, and check that C = n_head × head_dim. *(The script's random model has C = 128 and 4 heads of 32, with T = 10.)*
 
 3. **Count the parameters.** For depth 6 (C = 384, V = 32,768), derive each count by hand, then compare with the "Parameter counts" table printed at the start of training:
    - `wte` = V × C = 12,582,912, and `lm_head` the same;
@@ -964,11 +937,11 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 
    Which group is largest, and why does it barely cost any compute? *(Embeddings are lookups: no multiplications.)*
 
-4. **Why does the loss start at 10.40?** Use `init_weights` (L203–268) to explain. *(Hint: what do zero-initialized `c_proj` weights and a tiny `lm_head` imply about the first logits?)*
+4. **Why does the loss start at 10.40?** Use `init_weights` (L186–250) to explain. *(Hint: what do zero-initialized `c_proj` weights and a tiny `lm_head` imply about the first logits?)*
 
 5. **Sampling knobs.** Ask `chat_cli` the same question with `-t 0` (greedy), `-t 0.6` and `-t 1.5`, then with `-k 1` versus `-k 50`. Explain what you see using `sample_next_token` in `engine.py`.
 
-6. **Look at learned attention.** After pretraining, run `python -m tutorial.explore_attention --source base --layer 0`, then `--layer 5`. Find a previous-token head and a head that attends mostly to `<|bos|>`. With `--group dev` installed, add `--plot attention.png` and open the image. Then try a repeated phrase, such as `--text "Harry Potter went to the store. Harry Potter bought milk."`. In later layers, look for a head where tokens in the second sentence attend to the token *after* their first occurrence (the second " Harry" attending to the first " Potter"). That's an induction head, if your model has formed one.
+6. **Look at learned attention.** After pretraining, run `python -m tutorials.tutorial_ant.explore_attention --source base --layer 0`, then `--layer 5`. Find a previous-token head and a head that attends mostly to `<|bos|>`. With `--group dev` installed, add `--plot attention.png` and open the image. Then try a repeated phrase, such as `--text "Harry Potter went to the store. Harry Potter bought milk."`. In later layers, look for a head where tokens in the second sentence attend to the token *after* their first occurrence (the second " Harry" attending to the first " Potter"). That's an induction head, if your model has formed one.
 
 7. **Mini-research: ablations.** Each run takes about 10 minutes with `--num-iterations=500` on an M3 Pro. Compare the final "Validation bpb", and use `--model-tag` to keep runs apart (for example `--model-tag=abl_gelu`). Change one thing at a time, and undo it with `git stash` or `git checkout`. Ideas:
    - replace `F.relu(x).square()` with `F.gelu(x)`;
@@ -978,7 +951,7 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 
    A single short run is noisy, so repeat a run before trusting a small difference.
 
-8. **Write attention yourself.** In `CausalSelfAttention.forward`, temporarily replace the `flash_attn.flash_attn_func(...)` call with the explicit formula: copy `attention_by_hand` from the tutorial script, which takes and returns the (B, T, H, D) layout (keep only its first return value). Run the CPU debug configuration and compare the loss with the original code. Then revert.
+8. **Write attention yourself.** In `CausalSelfAttention.forward`, temporarily replace the `attention.causal_attention(...)` call with the explicit formula: copy `attention_by_hand` from the tutorial script, which takes and returns the (B, T, H, D) layout (keep only its first return value). Run the CPU debug configuration and compare the loss with the original code. Then revert.
 
 ---
 
@@ -989,15 +962,8 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 | `ModuleNotFoundError: No module named 'nanochat'` | Run from the repo root as a module: `python -m scripts.base_train`, not `python scripts/base_train.py`. In the editor, use the `launch.json` configurations. |
 | `MPS available: False` | You need Apple Silicon and an arm64 Python: `python -c "import platform; print(platform.machine())"` must print `arm64`, not `x86_64` (Rosetta). Sandboxed shells, such as an AI agent's sandbox, can also hide the GPU; run in your own terminal. |
 | Downloads fail with `403 Client Error: Forbidden`, or return a "Blocked Site" page | A network filter (a company web proxy or a campus firewall) is blocking huggingface.co, where all of nanochat's datasets live. Ask your IT department for access, or use a machine and network where it is allowed. |
-| `RuntimeError: Tensor for argument #3 'weight' is on CPU, but expected it to be on GPU` | You set `TORCH_COMPILE_DISABLE=1` while training on MPS; the fused optimizer step needs `torch.compile` there. Debug on the CPU (`--device-type=cpu`) or leave compilation on. |
-| Breakpoints inside `gpt.py` never hit during training | `torch.compile` is running the model. Use the `explore_attention` configuration or the CPU debug configuration (section 1.4). |
 | Training is slow, or stops when the laptop sleeps | Use `caffeinate -i …`, keep the charger plugged in and the lid open, and close other GPU-heavy apps. |
-| Memory pressure, swapping | Use `--device-batch-size=16` or `8` (same results, via gradient accumulation), or `NANOCHAT_DTYPE=bfloat16`. |
-| `bf16_mfu: 0.00`, `Peak memory usage: 0.00MiB` | These statistics are only measured on NVIDIA GPUs. |
-| "Flash Attention 3 not available, using PyTorch SDPA fallback" | Expected on a Mac. |
-| `python -m nanochat.engine` crashes | Its self-test calls `torch.cuda.synchronize()`. Use `chat_cli` or the base-model snippet in Part 2 step 5. |
-| `git status` shows `uv.lock` as modified | Harmless; see the note in section 1.3. For the exact committed versions: `git checkout uv.lock`, then `uv sync --extra cpu --frozen`. |
-| `code` or `cursor`: command not found | Install the shell command from the Command Palette (sections 1.4 and 1.5). After the Cursor → Grok Build rename, an old `/usr/local/bin/cursor` link may point at an app that no longer exists. |
+| Memory pressure, swapping | Try `--device-batch-size=2` or `1` and keep the total batch size fixed. |
 
 ---
 
@@ -1015,7 +981,7 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 - Zhang and Sennrich, [Root Mean Square Layer Normalization](https://arxiv.org/abs/1910.07467): RMSNorm.
 - So et al., [Primer](https://arxiv.org/abs/2109.08668): the ReLU² activation.
 - Keller Jordan, [Muon](https://kellerjordan.github.io/posts/muon/): the optimizer used for the weight matrices.
-- nanochat's own guides, linked from the [README](../README.md#guides), and [dev/LOG.md](../dev/LOG.md), the experiment log behind many of the design decisions.
+- nanochat's own guides, linked from the [README](../../README.md#guides), and [dev/LOG.md](../../dev/LOG.md), the experiment log behind many of the design decisions.
 
 ### Glossary
 
@@ -1041,6 +1007,4 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 | SFT | supervised fine-tuning on conversations, producing the chat model |
 | MPS | Metal Performance Shaders, PyTorch's GPU backend on Apple Silicon |
 | SDPA | `torch.nn.functional.scaled_dot_product_attention`, PyTorch's built-in fused attention |
-| FA3 | Flash Attention 3, a fast attention kernel for recent NVIDIA GPUs |
-| `torch.compile` | turns a model's Python code into optimized kernels; faster, but hides the code from the debugger |
 | checkpoint | saved weights (`model_*.pt`), optimizer state (`optim_*.pt`) and metadata (`meta_*.json`) |

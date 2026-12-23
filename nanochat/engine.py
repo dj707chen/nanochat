@@ -17,7 +17,7 @@ import signal
 import warnings
 from contextlib import contextmanager
 from collections import deque
-from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
+from nanochat.common import compute_init, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
 
 # -----------------------------------------------------------------------------
@@ -80,14 +80,7 @@ def use_calculator(expr):
 
 # -----------------------------------------------------------------------------
 class KVCache:
-    """
-    KV Cache designed for Flash Attention 3's flash_attn_with_kvcache API.
-
-    Key differences from FA2-style cache:
-    - Tensors are (B, T, H, D) not (B, H, T, D)
-    - FA3 updates the cache in-place during flash_attn_with_kvcache
-    - Position tracked per batch element via cache_seqlens tensor
-    """
+    """Per-layer key/value tensors with one shared position for the batch."""
 
     def __init__(self, batch_size, num_heads, seq_len, head_dim, num_layers, device, dtype):
         self.batch_size = batch_size
@@ -98,27 +91,38 @@ class KVCache:
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
         self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
         self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        # Current sequence length per batch element (FA3 needs int32)
-        self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        # All rows advance together. Keep the position on the host to avoid
+        # a device synchronization every time a layer reads it.
+        self.pos = 0
         # Previous token's normalized embedding for smear (set by model forward pass)
         self.prev_embedding = None
 
     def reset(self):
         """Reset cache to empty state."""
-        self.cache_seqlens.zero_()
+        self.pos = 0
         self.prev_embedding = None
 
     def get_pos(self):
         """Get current position (assumes all batch elements at same position)."""
-        return self.cache_seqlens[0].item()
+        return self.pos
 
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
 
+    def append(self, layer_idx, k, v):
+        """Write new tokens and return just the populated prefix for attention."""
+        k_cache, v_cache = self.get_layer_cache(layer_idx)
+        end = self.pos + k.size(1)
+        k_cache[:, self.pos:end] = k
+        v_cache[:, self.pos:end] = v
+        if layer_idx == self.n_layers - 1:
+            self.advance(k.size(1))
+        return k_cache[:, :end], v_cache[:, :end]
+
     def advance(self, num_tokens):
         """Advance the cache position by num_tokens."""
-        self.cache_seqlens += num_tokens
+        self.pos += num_tokens
 
     def prefill(self, other):
         """
@@ -131,7 +135,7 @@ class KVCache:
         other_pos = other.get_pos()
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
-        self.cache_seqlens.fill_(other_pos)
+        self.pos = other_pos
         # Copy smear state: expand batch=1 prev_embedding to num_samples
         if other.prev_embedding is not None:
             self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()
@@ -306,8 +310,7 @@ if __name__ == "__main__":
     """
     import time
     # init compute
-    device_type = autodetect_device_type()
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    device = compute_init()
     # load the model and tokenizer
     model, tokenizer, meta = load_model("base", device, phase="eval")
     bos_token_id = tokenizer.get_bos_token_id()
@@ -317,7 +320,7 @@ if __name__ == "__main__":
     prompt_tokens = tokenizer.encode("The chemical formula of water is", prepend=bos_token_id)
     # generate the reference sequence using the model.generate() function
     generated_tokens = []
-    torch.cuda.synchronize()
+    torch.mps.synchronize()
     t0 = time.time()
     stream = model.generate(prompt_tokens, **kwargs)
     for token in stream:
@@ -325,7 +328,7 @@ if __name__ == "__main__":
         chunk = tokenizer.decode([token])
         print(chunk, end="", flush=True)
     print()
-    torch.cuda.synchronize()
+    torch.mps.synchronize()
     t1 = time.time()
     print(f"Reference time: {t1 - t0:.2f}s")
     reference_ids = generated_tokens
@@ -333,7 +336,7 @@ if __name__ == "__main__":
     generated_tokens = []
     engine = Engine(model, tokenizer)
     stream = engine.generate(prompt_tokens, num_samples=1, **kwargs) # note: runs in fp32
-    torch.cuda.synchronize()
+    torch.mps.synchronize()
     t0 = time.time()
     for token_column, token_masks in stream:
         token = token_column[0] # only print out the first row
@@ -341,7 +344,7 @@ if __name__ == "__main__":
         chunk = tokenizer.decode([token])
         print(chunk, end="", flush=True)
     print()
-    torch.cuda.synchronize()
+    torch.mps.synchronize()
     t1 = time.time()
     print(f"Engine time: {t1 - t0:.2f}s")
     # compare the two sequences

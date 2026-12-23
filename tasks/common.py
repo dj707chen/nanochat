@@ -47,7 +47,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
     Every dataset on the hub has an auto-generated parquet export. We list the parquet
     shards via the hub API, download them (once) into the local cache directory, and
-    read them with pyarrow. Under torchrun, only one rank downloads, the others wait.
+    read them with pyarrow.
     """
     base_dir = get_base_dir()
     slug = repo_id.replace("/", "--")
@@ -57,7 +57,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     if not os.path.exists(manifest_path):
         os.makedirs(shards_dir, exist_ok=True)
         with FileLock(manifest_path + ".lock"):
-            # only a single rank acquires the lock and downloads, the others block
+            # only a single process acquires the lock and downloads, the others block
             # here and then skip the download because they recheck the manifest
             if not os.path.exists(manifest_path):
                 listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"

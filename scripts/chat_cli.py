@@ -1,12 +1,9 @@
 """
-New and upgraded chat mode because a lot of the code has changed since the last one.
-
-Intended to be run single GPU only atm:
+Chat with a fine-tuned model on this Mac.
 python -m scripts.chat_cli
 """
 import argparse
-import torch
-from nanochat.common import compute_init, autodetect_device_type
+from nanochat.common import add_device_argument, compute_init
 from nanochat.engine import Engine
 from nanochat.checkpoint_manager import load_model
 
@@ -17,13 +14,12 @@ parser.add_argument('-s', '--step', type=int, default=None, help='Step to load')
 parser.add_argument('-p', '--prompt', type=str, default='', help='Prompt the model, get a single response back')
 parser.add_argument('-t', '--temperature', type=float, default=0.6, help='Temperature for generation')
 parser.add_argument('-k', '--top-k', type=int, default=50, help='Top-k sampling parameter')
-parser.add_argument('--device-type', type=str, default='', choices=['cuda', 'cpu', 'mps'], help='Device type for evaluation: cuda|cpu|mps. empty => autodetect')
+add_device_argument(parser)
 args = parser.parse_args()
 
 # Init the model and tokenizer
 
-device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+device = compute_init(args.device_type)
 model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
 
 # Special tokens for the chat state machine

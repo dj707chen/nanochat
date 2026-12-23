@@ -1,12 +1,12 @@
 """
-Hands-on companion to tutorial/README.md: look inside the self-attention of nanochat's GPT.
+Hands-on companion to tutorials/tutorial_ant/README.md: look inside the self-attention of nanochat's GPT.
 
 Run from the repo root (the -m form is what makes `import nanochat` work):
 
-    python -m tutorial.explore_attention                      # tiny random model, needs no data
-    python -m tutorial.explore_attention --source base        # the base model you trained
-    python -m tutorial.explore_attention --source sft --layer 2 --head 1 --text "The cat sat on the mat because it was warm."
-    python -m tutorial.explore_attention --source base --plot attention.png   # needs matplotlib (uv sync --extra cpu --group dev)
+    python -m tutorials.tutorial_ant.explore_attention                      # tiny random model, needs no data
+    python -m tutorials.tutorial_ant.explore_attention --source base        # the base model you trained
+    python -m tutorials.tutorial_ant.explore_attention --source sft --layer 2 --head 1 --text "The cat sat on the mat because it was warm."
+    python -m tutorials.tutorial_ant.explore_attention --source base --plot attention.png   # needs matplotlib (uv sync --locked --group dev)
 
 Four experiments:
 1) Q, K, V as a "soft dictionary lookup", with hand-made 2-D vectors.
@@ -26,7 +26,7 @@ import torch.nn.functional as F
 
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.engine import KVCache
-from nanochat.flash_attention import flash_attn
+from nanochat import attention
 from nanochat.gpt import GPT, GPTConfig, apply_rotary_emb
 
 parser = argparse.ArgumentParser(description="Look inside nanochat's self-attention")
@@ -73,18 +73,18 @@ def toy_qkv():
 
 @contextmanager
 def record_attention_calls():
-    """Wrap flash_attn.flash_attn_func, which CausalSelfAttention.forward calls once per layer, to record its inputs and output."""
+    """Wrap attention.causal_attention, which CausalSelfAttention.forward calls once per layer, to record its inputs and output."""
     calls = []
-    original = flash_attn.flash_attn_func
-    def recorder(q, k, v, causal=False, window_size=(-1, -1)):
-        y = original(q, k, v, causal=causal, window_size=window_size)
-        calls.append(dict(q=q, k=k, v=v, y=y, window=window_size[0]))
+    original = attention.causal_attention
+    def recorder(q, k, v, window):
+        y = original(q, k, v, window)
+        calls.append(dict(q=q, k=k, v=v, y=y, window=window))
         return y
-    flash_attn.flash_attn_func = recorder
+    attention.causal_attention = recorder
     try:
         yield calls
     finally:
-        flash_attn.flash_attn_func = original
+        attention.causal_attention = original
 
 
 def attention_by_hand(q, k, v, window):
