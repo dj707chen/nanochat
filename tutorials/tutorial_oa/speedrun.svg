@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="1976" viewBox="0 0 1320 1976" role="img" aria-labelledby="title desc">
+  <title id="title">NanoChat speedrun commands and file paths</title>
+  <desc id="desc">Starting in the repository, uv prepares the GPU environment. Eight ClimbMix training shards and one validation shard arrive first. More shards download while tok_train and tok_eval run. Bash waits for the download. Then eight workers run each of base_train, base_eval, chat_sft and chat_eval in order. Base evaluation writes a CSV. Fine-tuning reads the base checkpoint and creates a separate chat checkpoint. Chat evaluation prints its results.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 22px; fill: #213b53 }
+      .code, .cmd, .path, .root, .subcmd { font-family: Menlo, Consolas, "Liberation Mono", monospace }
+      .code { font-size: 21px }
+      .title { font-size: 38px; font-weight: 700; fill: #11283e }
+      .root { font-size: 23px; font-weight: 700 }
+      .cmd { font-size: 23px; font-weight: 700; fill: #124a9d }
+      .subcmd { font-size: 20px; fill: #124a9d }
+      .path { font-size: 21px; font-weight: 700; fill: #075e57 }
+      .muted { fill: #49627a; font-size: 20px }
+      .label { font-size: 18px; font-weight: 700; letter-spacing: 1.7px; fill: #4b6277 }
+      .strong { font-weight: 700 }
+      .gold { font-weight: 700; fill: #944411 }
+      .white { fill: #fff }
+      .job { fill: #eaf2ff; stroke: #85acdc; stroke-width: 1.7 }
+      .file { fill: #e8f6f2; stroke: #8fc5bb; stroke-width: 1.5 }
+      .paper { fill: #f3f6f9; stroke: #beccd9; stroke-width: 1.5 }
+      .terminal { fill: #fff3e4; stroke: #e7b481; stroke-width: 1.5 }
+      .wire, .branch, .wait { stroke: #375674; stroke-width: 2.7; fill: none; stroke-linejoin: round }
+      .wire { marker-end: url(#arrow) }
+      .wait { stroke: #70509d; stroke-dasharray: 8 6; marker-end: url(#join) }
+    </style>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path fill="#375674" d="M0 0 12 6 0 12Z"/>
+    </marker>
+    <marker id="join" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path fill="#70509d" d="M0 0 12 6 0 12Z"/>
+    </marker>
+    <!-- [Codex] Horizontal arrows mean read and write. Vertical arrows indicate scheduling. -->
+    <g id="io">
+      <path class="wire" d="M467 0H499"/>
+      <path class="wire" d="M819 0H851"/>
+    </g>
+  </defs>
+
+  <rect width="1320" height="1976" fill="#fff"/>
+  <text x="32" y="56" class="title">NanoChat speedrun</text>
+  <text x="1288" y="53" class="root" text-anchor="end">runs/speedrun.sh</text>
+  <text x="33" y="96">Cache root <tspan class="root">$HOME/.cache/nanochat/</tspan>  ·  <tspan class="code">./</tspan> marks the repository root. This example starts with an empty cache.</text>
+  <path d="M32 119H1288" stroke="#c4d0db" stroke-width="1.5"/>
+  <g text-anchor="middle">
+    <text x="249" y="151" class="label">READS</text>
+    <text x="660" y="151" class="label">RUNS</text>
+    <text x="1071" y="151" class="label">WRITES OR PRINTS</text>
+  </g>
+
+  <!-- [Codex] The environment and package files live in the checkout. Training artifacts use the cache root above. -->
+  <rect class="paper" x="32" y="170" width="434" height="102" rx="13"/>
+  <text x="52" y="211" class="code">./.python-version</text>
+  <text x="52" y="246" class="code">./pyproject.toml  ./uv.lock</text>
+  <use href="#io" y="221"/>
+  <rect class="job" x="501" y="170" width="318" height="102" rx="13"/>
+  <text x="660" y="211" text-anchor="middle" class="cmd">uv sync --extra gpu</text>
+  <text x="660" y="247" text-anchor="middle" class="muted">Set up and activate Python</text>
+  <rect class="file" x="854" y="170" width="434" height="102" rx="13"/>
+  <text x="874" y="211" class="path">./.venv/bin/activate</text>
+  <text x="874" y="246" class="code">./.venv/bin/{python,torchrun}</text>
+  <path class="wire" d="M660 272V307"/>
+
+  <rect class="paper" x="32" y="309" width="434" height="128" rx="13"/>
+  <text x="52" y="344" class="strong">ClimbMix on Hugging Face</text>
+  <text x="52" y="378" class="code">karpathy/climbmix-400b-shuffle</text>
+  <text x="52" y="411" class="code">shard_NNNNN.parquet</text>
+  <use href="#io" y="373"/>
+  <rect class="job" x="501" y="309" width="318" height="128" rx="13"/>
+  <text x="660" y="355" text-anchor="middle" class="cmd">nanochat.dataset</text>
+  <text x="660" y="392" text-anchor="middle" class="cmd">-n 8</text>
+  <text x="660" y="420" text-anchor="middle" class="muted">First download</text>
+  <rect class="file" x="854" y="309" width="434" height="128" rx="13"/>
+  <text x="874" y="344" class="path">base_data_climbmix/</text>
+  <text x="874" y="378" class="code">shard_{00000..00007}.parquet</text>
+  <text x="874" y="411" class="code">shard_06542.parquet <tspan class="muted">· validation</tspan></text>
+
+  <!-- [Codex] The shell forks one download. Only the right lane has a dependency between the two tokenizer jobs. -->
+  <path class="branch" d="M660 437V464"/>
+  <circle cx="660" cy="464" r="5" fill="#375674"/>
+  <path class="wire" d="M660 464H340Q326 464 326 478V493"/>
+  <path class="wire" d="M660 464H980Q994 464 994 478V493"/>
+  <rect x="32" y="495" width="589" height="378" rx="15" fill="#f6f3fb" stroke="#b3a1d1" stroke-width="1.8"/>
+  <text x="56" y="532" class="label" style="fill:#66488f">BACKGROUND DOWNLOAD</text>
+  <text x="56" y="574" class="cmd" style="fill:#573a87">nanochat.dataset -n 170 &amp;</text>
+  <text x="56" y="618"><tspan class="strong">Reads</tspan> the same ClimbMix source.</text>
+  <text x="56" y="655"><tspan class="strong">Reuses</tspan> the first eight files and validation shard.</text>
+  <path stroke="#cfc4e1" d="M56 680H597"/>
+  <text x="56" y="720" class="path">base_data_climbmix/</text>
+  <text x="56" y="757" class="code">shard_00008.parquet … shard_00169.parquet</text>
+  <text x="56" y="806">Adds 162 training files on a clean run.</text>
+  <text x="56" y="843" class="strong">Total  ·  170 training files + 1 validation file</text>
+
+  <rect class="job" x="699" y="495" width="589" height="178" rx="15"/>
+  <text x="723" y="532" class="cmd">scripts.tok_train</text>
+  <text x="723" y="567">Reads training shards in <tspan class="code">base_data_climbmix/</tspan></text>
+  <text x="723" y="608" class="strong">Writes</text>
+  <text x="821" y="608" class="path">tokenizer/tokenizer.pkl</text>
+  <text x="821" y="644" class="path">tokenizer/token_bytes.pt</text>
+  <path class="wire" d="M994 673V705"/>
+  <rect class="job" x="699" y="707" width="589" height="166" rx="15"/>
+  <text x="723" y="745" class="cmd">scripts.tok_eval</text>
+  <text x="723" y="781">Reads <tspan class="code">tokenizer/tokenizer.pkl</tspan>, both splits,</text>
+  <text x="723" y="812">built-in examples and tiktoken vocabularies.</text>
+  <text x="723" y="848" class="gold">Terminal  ·  bytes per token</text>
+  <path class="wait" d="M326 873V918Q326 930 338 930H434"/>
+  <path class="wire" d="M994 873V918Q994 930 982 930H886"/>
+  <rect x="436" y="900" width="448" height="60" rx="12" fill="#233c59"/>
+  <text x="660" y="938" text-anchor="middle" class="root white">wait $DATASET_DOWNLOAD_PID</text>
+  <path class="wire" d="M660 960V1018"/>
+  <text x="249" y="999" text-anchor="middle" class="label">READS</text>
+  <text x="1071" y="999" text-anchor="middle" class="label">WRITES OR PRINTS</text>
+  <text x="680" y="996" class="muted">8 workers per stage</text>
+
+  <!-- [Codex] The file names assume the speedrun defaults. Base evaluation and SFT consume the same base checkpoint. -->
+  <rect class="paper" x="32" y="1020" width="434" height="161" rx="13"/>
+  <text x="52" y="1054" class="code">base_data_climbmix/*.parquet</text>
+  <text x="52" y="1087" class="code">tokenizer/tokenizer.pkl</text>
+  <text x="52" y="1120" class="code">tokenizer/token_bytes.pt</text>
+  <text x="52" y="1153" class="code">eval_bundle/ <tspan class="muted">· CORE tasks</tspan></text>
+  <use href="#io" y="1100"/>
+  <rect class="job" x="501" y="1020" width="318" height="161" rx="13"/>
+  <text x="660" y="1070" text-anchor="middle" class="cmd">scripts.base_train</text>
+  <text x="660" y="1108" text-anchor="middle" class="subcmd">--depth=24 --fp8</text>
+  <text x="660" y="1149" text-anchor="middle">Pretrain on text</text>
+  <rect class="file" x="854" y="1020" width="434" height="161" rx="13"/>
+  <text x="874" y="1054" class="path">base_checkpoints/d24/</text>
+  <text x="894" y="1087" class="code">model_005568.pt</text>
+  <text x="894" y="1120" class="code">meta_005568.json</text>
+  <text x="894" y="1153" class="code">optim_005568_rank{r}.pt</text>
+  <path class="wire" d="M660 1181V1210"/>
+
+  <rect class="paper" x="32" y="1212" width="434" height="157" rx="13"/>
+  <text x="52" y="1246" class="path">base_checkpoints/d24/</text>
+  <text x="52" y="1278" class="muted">Model + metadata at step 005568</text>
+  <text x="52" y="1311" class="code">tokenizer/*  eval_bundle/</text>
+  <text x="52" y="1344" class="code">base_data_climbmix/*.parquet</text>
+  <use href="#io" y="1291"/>
+  <rect class="job" x="501" y="1212" width="318" height="157" rx="13"/>
+  <text x="660" y="1273" text-anchor="middle" class="cmd">scripts.base_eval</text>
+  <text x="660" y="1317" text-anchor="middle">Evaluate the base model</text>
+  <rect class="file" x="854" y="1212" width="434" height="157" rx="13"/>
+  <text x="874" y="1246" class="path">base_eval/base_model_005568.csv</text>
+  <text x="874" y="1278">Task scores and the CORE metric</text>
+  <text x="874" y="1311" class="gold">Terminal</text>
+  <text x="874" y="1344">Bits per byte, samples and CORE</text>
+  <path class="wire" d="M660 1369V1398"/>
+
+  <rect class="paper" x="32" y="1400" width="434" height="161" rx="13"/>
+  <text x="52" y="1434" class="path">base_checkpoints/d24/</text>
+  <text x="52" y="1467" class="muted">Model, metadata and optimizer</text>
+  <text x="52" y="1500" class="code">tokenizer/*</text>
+  <text x="52" y="1533" class="code">task_data/ <tspan class="muted">· training and tests</tspan></text>
+  <use href="#io" y="1480"/>
+  <rect class="job" x="501" y="1400" width="318" height="161" rx="13"/>
+  <text x="660" y="1467" text-anchor="middle" class="cmd">scripts.chat_sft</text>
+  <text x="660" y="1508" text-anchor="middle">Fine-tune on replies</text>
+  <rect class="file" x="854" y="1400" width="434" height="161" rx="13"/>
+  <text x="874" y="1434" class="path">chatsft_checkpoints/d24/</text>
+  <text x="894" y="1467" class="code">model_{s}.pt</text>
+  <text x="894" y="1500" class="code">meta_{s}.json</text>
+  <text x="894" y="1533" class="code">optim_{s}_rank{r}.pt</text>
+  <path class="wire" d="M660 1561V1590"/>
+
+  <rect class="paper" x="32" y="1592" width="434" height="156" rx="13"/>
+  <text x="52" y="1626" class="path">chatsft_checkpoints/d24/</text>
+  <text x="52" y="1659" class="muted">Model + metadata at step <tspan class="code">{s}</tspan></text>
+  <text x="52" y="1692" class="code">tokenizer/tokenizer.pkl</text>
+  <text x="52" y="1725" class="code">task_data/ <tspan class="muted">· five test sets</tspan></text>
+  <use href="#io" y="1670"/>
+  <rect class="job" x="501" y="1592" width="318" height="156" rx="13"/>
+  <text x="660" y="1642" text-anchor="middle" class="cmd">scripts.chat_eval</text>
+  <text x="660" y="1679" text-anchor="middle" class="subcmd">-i sft</text>
+  <text x="660" y="1717" text-anchor="middle">Evaluate chat replies</text>
+  <rect class="terminal" x="854" y="1592" width="434" height="156" rx="13"/>
+  <text x="874" y="1636" class="gold">Terminal only</text>
+  <text x="874" y="1676">Five task accuracies and ChatCORE</text>
+  <text x="874" y="1714" class="muted">No chat results file by default.</text>
+
+  <!-- [Codex] The two evaluation caches are populated on first use and shared across ranks. -->
+  <path d="M32 1782H1288" stroke="#c4d0db" stroke-width="1.5"/>
+  <text x="32" y="1822" class="strong">Downloaded on first use</text>
+  <text x="32" y="1861" class="code">eval_bundle.zip → eval_bundle/{core.yaml, eval_meta_data.csv, eval_data/{dataset_uri}}</text>
+  <text x="32" y="1898" class="code">task_data/{slug}/{subset}/{split}/ → manifest.json + 00000.parquet, 00001.parquet, …</text>
+  <text x="32" y="1947"><tspan class="code">{r}</tspan> is the worker rank, 0–7.   <tspan class="code">{s}</tspan> is the six-digit final chat step.   <tspan class="code">005568</tspan> is the expected base step for these defaults.</text>
+</svg>

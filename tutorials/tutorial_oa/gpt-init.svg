@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1400" viewBox="0 0 1120 1400" role="img" aria-labelledby="title desc">
+  <title id="title">What NanoChat's GPT.__init__ builds</title>
+  <desc id="desc">Follow token IDs down the left column. transformer.wte embeds them. smear_gate and smear_lambda mix each token with its predecessor. In each layer, resid_lambdas and x0_lambdas blend the running state with x0. Each transformer.h block adds attention and an MLP. The cos and sin buffers rotate queries and keys. window_sizes controls visible history and value_embeds supplies extra values in selected blocks. After the stack, backout_lambda scales a saved block output for subtraction. RMSNorm and lm_head produce vocabulary scores, which are cropped and capped.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 21px; fill: #273c50 }
+      .title { font-weight: 700; font-size: 35px; fill: #11283e }
+      .name, .code, .formula, .type { font-family: Menlo, Consolas, "Liberation Mono", monospace }
+      .name { font-size: 24px; font-weight: 700 }
+      .type { font-size: 18px; fill: #51667c }
+      .code { font-size: 21px }
+      .formula { font-size: 23px; fill: #11283e }
+      .small { font-size: 19px }
+      .label { font-size: 22px; font-weight: 700; fill: #142b42 }
+      .module { fill: #134ca4 }
+      .factor { fill: #98400c }
+      .fixed { fill: #08645d }
+      .quiet { fill: #455f76 }
+      .stage { fill: #f5f7fa; stroke: #aabac8; stroke-width: 1.5 }
+      .blue { fill: #eaf2ff; stroke: #7fa7de; stroke-width: 1.6 }
+      .orange { fill: #fff2e3; stroke: #e3a063; stroke-width: 1.6 }
+      .green { fill: #e6f6f2; stroke: #65afa3; stroke-width: 1.6 }
+      .wire, .skip, .join { fill: none; stroke-linejoin: round; stroke-width: 2.6 }
+      .wire { stroke: #324e68; marker-end: url(#arrow) }
+      .skip { stroke: #6955a2; stroke-dasharray: 8 6; marker-end: url(#violet) }
+      .saved { fill: #614994 }
+      .join { stroke: #324e68 }
+    </style>
+    <marker id="arrow" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path fill="#324e68" d="M0 0 11 5.5 0 11Z"/>
+    </marker>
+    <marker id="violet" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path fill="#6955a2" d="M0 0 11 5.5 0 11Z"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="1400" fill="#fff"/>
+  <text x="38" y="52" class="title">What <tspan font-family="Menlo, Consolas, monospace">GPT.__init__</tspan> builds</text>
+  <text x="1082" y="50" text-anchor="end" class="code quiet">nanochat/gpt.py</text>
+  <g class="small">
+    <rect x="40" y="83" width="15" height="15" rx="3" fill="#2265bd"/>
+    <text x="65" y="98" class="small">Module</text>
+    <rect x="187" y="83" width="15" height="15" rx="3" fill="#bd560e"/>
+    <text x="212" y="98" class="small">Learned multiplier</text>
+    <rect x="433" y="83" width="15" height="15" rx="3" fill="#098071"/>
+    <text x="458" y="98" class="small">Setting or buffer</text>
+    <path class="skip" d="M691 90h49"/>
+    <text x="754" y="98" class="small">Saved features</text>
+    <path class="wire" d="M940 90h44"/>
+    <text x="997" y="98" class="small">Data flow</text>
+  </g>
+  <path stroke="#d1dce5" d="M38 119H1082"/>
+
+  <!-- [Codex] Read down the main path. Attribute names omit the common self. prefix. -->
+  <g text-anchor="middle">
+    <text x="380" y="154" class="label">Token IDs <tspan class="code">idx  [B, T]</tspan></text>
+    <path class="wire" d="M380 166V188"/>
+  </g>
+  <rect x="96" y="190" width="568" height="96" rx="13" class="blue"/>
+  <text x="120" y="229" class="name module">transformer.wte</text>
+  <text x="638" y="228" text-anchor="end" class="type">nn.Embedding</text>
+  <text x="120" y="264">Look up a vector for each ID, then apply RMSNorm.</text>
+  <rect x="732" y="150" width="352" height="136" rx="13" class="green"/>
+  <text x="752" y="188" class="name fixed">config</text>
+  <text x="752" y="220">Sets the vocabulary, width,</text>
+  <text x="752" y="247">depth and context length</text>
+  <text x="752" y="274">for the whole model.</text>
+  <path class="wire" d="M380 286V331"/>
+  <text x="358" y="316" text-anchor="end" class="code quiet">x  [B, T, C]</text>
+  <circle cx="380" cy="306" r="4.5" fill="#324e68"/>
+  <path class="wire" d="M380 306H683Q695 306 695 318V336Q695 348 707 348H730"/>
+
+  <!-- [Codex] g[t] combines the output of a learned projection with one learned scalar. -->
+  <rect x="96" y="333" width="568" height="136" rx="13" class="stage"/>
+  <text x="120" y="369" class="label">Mix in the previous token</text>
+  <text x="120" y="411" class="formula">x0[t] = x[t] + g[t] × x[t−1]</text>
+  <text x="120" y="447">The first token keeps its own vector.</text>
+  <rect x="732" y="306" width="352" height="84" rx="12" class="blue"/>
+  <text x="752" y="339" class="name module">smear_gate</text>
+  <text x="752" y="370" class="small">24 features of <tspan class="code">x[t]</tspan> → one score</text>
+  <path class="wire" d="M908 390V416"/>
+  <rect x="732" y="418" width="352" height="82" rx="12" class="orange"/>
+  <text x="752" y="451" class="name factor">smear_lambda</text>
+  <text x="752" y="481" class="small">Scale sigmoid(score) to get <tspan class="code">g[t]</tspan>.</text>
+  <path class="wire" d="M732 459H705Q694 459 694 448V413Q694 402 683 402H666"/>
+
+  <!-- [Codex] x0 branches off before the loop. It is available to every blend. -->
+  <rect x="69" y="533" width="622" height="474" rx="20" fill="#fbfdff" stroke="#859bb0" stroke-width="2"/>
+  <rect x="70" y="534" width="620" height="62" rx="19" fill="#e8eef5"/>
+  <rect x="70" y="565" width="620" height="31" fill="#e8eef5"/>
+  <text x="96" y="574" class="label">Repeat for each layer</text>
+  <text x="662" y="574" text-anchor="end" class="code">i = 0 … n_layer − 1</text>
+  <path class="wire" d="M380 469V531"/>
+  <path class="skip" d="M380 504H54Q38 504 38 520V643Q38 659 54 659H94"/>
+  <circle cx="380" cy="504" r="5.5" fill="#6955a2"/>
+  <text x="96" y="494" class="code saved">save x0</text>
+  <text x="400" y="511" class="code quiet">x = x0</text>
+  <rect x="96" y="613" width="568" height="101" rx="12" class="stage"/>
+  <text x="120" y="649" class="label">Blend the current and starting features</text>
+  <text x="120" y="692" class="formula">x ← <tspan class="factor">a</tspan> × x + <tspan class="factor">b</tspan> × <tspan class="saved">x0</tspan></text>
+  <rect x="732" y="576" width="352" height="138" rx="12" class="orange"/>
+  <text x="752" y="611" class="code factor" font-weight="700">a = resid_lambdas[i]</text>
+  <text x="752" y="650" class="code factor" font-weight="700">b = x0_lambdas[i]</text>
+  <text x="752" y="690" class="small">One pair of scalars per layer.</text>
+  <path class="wire" d="M732 662H666"/>
+
+  <!-- [Codex] The two additions are sequential. The MLP uses the result of attention. -->
+  <path class="wire" d="M380 714V747"/>
+  <rect x="96" y="749" width="568" height="205" rx="13" class="blue"/>
+  <text x="120" y="786" class="name module">transformer.h[i]</text>
+  <text x="638" y="785" text-anchor="end" class="type">Block</text>
+  <rect x="118" y="804" width="524" height="51" rx="7" fill="#fff"/>
+  <text x="138" y="837" class="formula">x ← x + <tspan class="module" font-weight="700">attn</tspan>(norm(x), …)</text>
+  <path class="wire" d="M380 855V879"/>
+  <rect x="118" y="881" width="524" height="51" rx="7" fill="#fff"/>
+  <text x="138" y="914" class="formula">x ← x + <tspan class="module" font-weight="700">mlp</tspan>(norm(x))</text>
+
+  <!-- [Codex] Attention takes position buffers, a window and optional values indexed by token ID. -->
+  <rect x="732" y="736" width="352" height="173" rx="12" class="green"/>
+  <text x="752" y="771" class="code fixed" font-weight="700">rotary_seq_len</text>
+  <text x="752" y="799" class="small">Length of the <tspan class="code fixed" font-weight="700">cos</tspan> and <tspan class="code fixed" font-weight="700">sin</tspan> tables.</text>
+  <text x="752" y="826" class="small">They rotate queries and keys.</text>
+  <text x="752" y="864" class="code fixed" font-weight="700">window_sizes[i]</text>
+  <text x="752" y="891" class="small">Limits how far back a head looks.</text>
+  <rect x="732" y="927" width="352" height="115" rx="12" class="blue"/>
+  <text x="752" y="961" class="code module" font-weight="700">value_embeds[str(i)]</text>
+  <text x="752" y="992" class="small">Selected layers look up <tspan class="code">idx</tspan></text>
+  <text x="752" y="1019" class="small">and add gated features to V.</text>
+  <path class="join" d="M732 984H723Q711 984 711 972V830"/>
+  <circle cx="711" cy="830" r="4.5" fill="#324e68"/>
+  <path class="wire" d="M732 830H644"/>
+
+  <!-- [Codex] The saved block output is read once after the stack, just before the last RMSNorm. -->
+  <path class="wire" d="M380 954V1056"/>
+  <path class="skip" d="M380 981H54Q38 981 38 997V1100Q38 1116 54 1116H94"/>
+  <circle cx="380" cy="981" r="5.5" fill="#6955a2"/>
+  <text x="96" y="1034" class="code saved">save x_backout</text>
+  <text x="399" y="1034" class="small quiet">After the last layer</text>
+  <rect x="96" y="1058" width="568" height="108" rx="13" class="stage"/>
+  <text x="120" y="1097" class="label">Subtract the saved features, then normalize</text>
+  <text x="120" y="1141" class="formula">x ← norm(x − <tspan class="factor">c</tspan> × <tspan class="saved">x_backout</tspan>)</text>
+  <rect x="732" y="1058" width="352" height="108" rx="12" class="orange"/>
+  <text x="752" y="1092" class="code factor" font-weight="700">c = backout_lambda</text>
+  <text x="752" y="1122" class="small">Scales the output saved at</text>
+  <text x="752" y="1149" class="code">i = n_layer // 2</text>
+  <path class="wire" d="M732 1112H666"/>
+  <path class="wire" d="M380 1166V1198"/>
+  <rect x="96" y="1200" width="568" height="97" rx="13" class="blue"/>
+  <text x="120" y="1238" class="name module">lm_head</text>
+  <text x="638" y="1237" text-anchor="end" class="type">Linear</text>
+  <text x="120" y="1274">Project each vector to vocabulary scores.</text>
+  <path class="wire" d="M664 1248H730"/>
+  <rect x="732" y="1200" width="352" height="97" rx="12" class="stage"/>
+  <text x="752" y="1238" class="label">Crop and cap</text>
+  <text x="752" y="1274" class="small">Drop padding and limit extremes.</text>
+  <path class="wire" d="M908 1297V1323"/>
+  <rect x="96" y="1325" width="988" height="55" rx="11" fill="#172f49"/>
+  <text x="120" y="1360" style="fill:#ffffff">Return scores, or compute the loss if targets are supplied.</text>
+  <text x="1060" y="1361" text-anchor="end" class="code" style="fill:#ffffff">logits  [B, T, Vocab]</text>
+</svg>
