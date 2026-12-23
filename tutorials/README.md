@@ -15,4 +15,4 @@ so make the links in the respective tutorial working, check out the correspondin
 Created `macOnly` branch to stripe away all GPU related code, keep code that are needed for running Mac ARM only.
 
 - Check out `macOnly` branch
-- Run `runs/runmac.sh`
+- Execute `runs/runmac.sh`
