@@ -136,7 +136,7 @@ class CausalSelfAttention(nn.Module):
 
         """[Codex] For each query the backend computes softmax(Q @ K.T / sqrt(D) + mask) @ V.
             The mask gives future positions zero weight and can also exclude distant history. See
-            tutorial_oa/trace.py for the expanded calculation on a four-token example."""
+            tutorials/tutorial_oa/trace.py for the expanded calculation on a four-token example."""
         if kv_cache is None:
             """[Codex] Training and uncached inference process all T queries at once.
                 Full attention compares quadratically many pairs, though fused kernels can avoid

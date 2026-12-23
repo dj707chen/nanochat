@@ -1,4 +1,4 @@
-"""Follow a token through NanoChat. Run `python -m tutorial_oa.trace` from the repo root."""
+"""Follow a token through NanoChat. Run `python -m tutorials.tutorial_oa.trace` from the repo root."""
 
 import math
 import os

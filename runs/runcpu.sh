@@ -8,7 +8,7 @@
 
 # region [Codex] This is a complete small training run.
 # To inspect just one update on a Mac, use the much shorter CPU example in
-# tutorial_oa/README.md. This script resets the cache path below, so training a tokenizer here
+# tutorials/tutorial_oa/README.md. This script resets the cache path below, so training a tokenizer here
 # can replace the one used by other checkpoints in that directory.
 # endregion
 

@@ -6,7 +6,7 @@
       "name": "Trace one NanoChat block",
       "type": "debugpy",
       "request": "launch",
-      "module": "tutorial_oa.trace",
+      "module": "tutorials.tutorial_oa.trace",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
       "justMyCode": true
