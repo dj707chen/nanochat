@@ -1,12 +1,12 @@
 """
-Hands-on companion to tutorial/README.md: look inside the self-attention of nanochat's GPT.
+Hands-on companion to tutorials/tutorial_ant/README.md: look inside the self-attention of nanochat's GPT.
 
 Run from the repo root (the -m form is what makes `import nanochat` work):
 
-    python -m tutorial.explore_attention                      # tiny random model, needs no data
-    python -m tutorial.explore_attention --source base        # the base model you trained
-    python -m tutorial.explore_attention --source sft --layer 2 --head 1 --text "The cat sat on the mat because it was warm."
-    python -m tutorial.explore_attention --source base --plot attention.png   # needs matplotlib (uv sync --extra cpu --group dev)
+    python -m tutorials.tutorial_ant.explore_attention                      # tiny random model, needs no data
+    python -m tutorials.tutorial_ant.explore_attention --source base        # the base model you trained
+    python -m tutorials.tutorial_ant.explore_attention --source sft --layer 2 --head 1 --text "The cat sat on the mat because it was warm."
+    python -m tutorials.tutorial_ant.explore_attention --source base --plot attention.png   # needs matplotlib (uv sync --extra cpu --group dev)
 
 Four experiments:
 1) Q, K, V as a "soft dictionary lookup", with hand-made 2-D vectors.

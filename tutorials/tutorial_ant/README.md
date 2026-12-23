@@ -12,7 +12,7 @@ This tutorial teaches how a GPT-style Transformer works by reading, running, and
 
 **How to read it.** Do Part 1, start the training run in Part 2 (it takes a while), and read Parts 3 to 5 while it runs. Part 6 has exercises.
 
-**Tested on** a MacBook Pro M3 Pro (36 GB) with Python 3.10.19, PyTorch 2.9.1 and nanochat commit `92d63d4`. Line numbers refer to that commit; if the code has moved since, search for the quoted code instead.
+**Tested on** a MacBook Pro M3 Pro (36 GB) with Python 3.10.19, PyTorch 2.9.1 and nanochat commit `92d63d4`. Line numbers refer to commit `b473d7f`, which has the same code plus explanatory comments tagged `[AI]`; if the code has moved since, search for the quoted code instead.
 
 ## Contents
 
@@ -33,7 +33,7 @@ This tutorial teaches how a GPT-style Transformer works by reading, running, and
 ```
 nanochat/
 ├── nanochat/
-│   ├── gpt.py                 ← THE Transformer model (~550 lines). Most of this tutorial is about this file.
+│   ├── gpt.py                 ← THE Transformer model (~800 lines with comments). Most of this tutorial is about this file.
 │   ├── flash_attention.py     ← the attention kernel call (on a Mac: PyTorch's scaled_dot_product_attention)
 │   ├── engine.py              ← fast inference: KV cache + sampling loop
 │   ├── tokenizer.py           ← text ⇄ token ids (byte-pair encoding)
@@ -48,7 +48,7 @@ nanochat/
 │   └── chat_cli.py            ← chat with the model in the terminal
 ├── runs/runcpu.sh             ← the whole pipeline, sized for a laptop
 ├── tests/                     ← pytest unit tests
-└── tutorial/
+└── tutorials/tutorial_ant/
     ├── README.md              ← this file
     └── explore_attention.py   ← runnable experiments that go with Parts 4 and 5
 ```
@@ -81,7 +81,7 @@ uv --version
 
 ```bash
 mkdir -p ~/AI && cd ~/AI
-git clone https://github.com/karpathy/nanochat.git
+git clone https://github.com/dj707chen/nanochat.git
 cd nanochat
 uv sync --extra cpu
 source .venv/bin/activate
@@ -126,7 +126,7 @@ You should see `2.9.1 | MPS available: True`.
          "name": "Tutorial: explore_attention",
          "type": "debugpy",
          "request": "launch",
-         "module": "tutorial.explore_attention",
+         "module": "tutorials.tutorial_ant.explore_attention",
          "cwd": "${workspaceFolder}",
          "console": "integratedTerminal",
          "justMyCode": false
@@ -167,7 +167,7 @@ You should see `2.9.1 | MPS available: True`.
    - The tiny `base_train` configuration needs the tokenizer and data from Part 2 (steps 1 and 2). It runs 3 steps in a few seconds and writes a throw-away checkpoint to `~/.cache/nanochat/base_checkpoints/debug/`. Delete that folder when you're done: if it's the only base model present, later scripts would load it.
    - `explore_attention` needs no data and runs the model eagerly, so it is the easiest way to stop inside `CausalSelfAttention.forward`.
 
-9. **Use the debugger to read code.** Open `nanochat/gpt.py` and click in the gutter left of line 89 (`q = self.c_q(x).view(...)`) to set a red breakpoint. Open Run and Debug (⇧⌘D), pick **Tutorial: explore_attention**, and press F5. When execution stops:
+9. **Use the debugger to read code.** Open `nanochat/gpt.py` and click in the gutter left of line 151 (`q = self.c_q(x).view(...)`) to set a red breakpoint. Open Run and Debug (⇧⌘D), pick **Tutorial: explore_attention**, and press F5. When execution stops:
    - the **Variables** pane shows `x`, `B`, `T`, `C`, and hovering over a variable shows its value;
    - the **Debug Console** evaluates expressions such as `x.shape`, `self.n_head`, `self.c_q.weight.shape`;
    - F10 steps over a line, F11 steps into a function, ⇧F11 steps out, F5 continues;
@@ -198,13 +198,13 @@ Grok Build is the editor previously called Cursor, which is built on VS Code. Ev
 2. **Shell command:** ⇧⌘P, type `shell command`, and run the **Install … command in PATH** entry. The app ships `cursor` and `grok-build` launchers (in `Grok Build.app/Contents/Resources/app/bin/`). If you installed the `cursor` command back when the app was called Cursor, `/usr/local/bin/cursor` may still point at the old `/Applications/Cursor.app` and fail with "command not found"; re-run the install. `open -a "Grok Build" ~/AI/nanochat` always works.
 3. **Extensions** come from Grok Build's own marketplace. Install **Python** (`ms-python.python`) and **Python Debugger** (`ms-python.debugpy`). Microsoft's Pylance only runs in Microsoft's VS Code, so Grok Build ships its own Pyright-based language server (**Cursor Pyright**, `anysphere.cursorpyright`) for autocomplete and go-to-definition; accept it if prompted.
 4. **Interpreter:** same as VS Code, ⇧⌘P → **Python: Select Interpreter** → `./.venv/bin/python`.
-5. **Use the AI as a tutor, not an oracle.** Select a few lines, for example the body of `CausalSelfAttention.forward`, add them to the chat, and ask specific questions: *"For B=1, T=12, n_head=6, head_dim=64, what is the shape of every tensor on these lines?"* Then check the answer with a breakpoint. Asking for a small experiment, like the ones in `tutorial/explore_attention.py`, teaches more than asking for an explanation.
+5. **Use the AI as a tutor, not an oracle.** Select a few lines, for example the body of `CausalSelfAttention.forward`, add them to the chat, and ask specific questions: *"For B=1, T=12, n_head=6, head_dim=64, what is the shape of every tensor on these lines?"* Then check the answer with a breakpoint. Asking for a small experiment, like the ones in `tutorials/tutorial_ant/explore_attention.py`, teaches more than asking for an explanation.
 6. **Run long training jobs in your own terminal**, not through an AI agent. Agent commands may run in a sandbox that hides the Mac's GPU; inside such a sandbox `torch.backends.mps.is_available()` returns `False`.
 
 ### 1.6 Sanity check
 
 ```bash
-python -m tutorial.explore_attention
+python -m tutorials.tutorial_ant.explore_attention
 ```
 
 This takes a couple of seconds on the CPU, needs no data or downloads, and prints four numbered sections. If it does, your environment works. Part 4 explains the output.
@@ -236,6 +236,82 @@ Everything is written to `~/.cache/nanochat` (set the `NANOCHAT_BASE_DIR` enviro
 ├── task_data/              conversation and benchmark datasets for SFT
 └── chatsft_checkpoints/d6/
 ```
+
+**The full-size version.** `runs/speedrun.sh` is the same pipeline sized for 8 H100 GPUs. The diagram shows each step it runs, in order, with the files that step reads and writes. Paths are relative to `~/.cache/nanochat/`, except in step 0, where they are relative to the repo root. `web:` marks a download, which is skipped if the data is already there.
+
+```
+reads                             runs/speedrun.sh calls             writes
+──────────────────────────────    ───────────────────────────────    ─────────────────────────────
+                                  ┌─────────────────────────────┐
+pyproject.toml, uv.lock,       ──►│ 0 uv sync --extra gpu       ├──► .venv/
+.python-version                   │   installs the packages     │
+                                  └──────────────┬──────────────┘
+                                                 ▼
+                                  ┌─────────────────────────────┐
+web: huggingface.co/datasets/  ──►│ 1 nanochat.dataset -n 8     ├──► base_data_climbmix/
+karpathy/climbmix-400b-shuffle    │   8 shards + validation     │      shard_00000 … 00007.parquet
+                                  └──────────────┬──────────────┘      shard_06542.parquet
+                                                 ▼
+                                  ┌─────────────────────────────┐
+web: same dataset              ──►│ 2 nanochat.dataset -n 170 & ├──► base_data_climbmix/
+                                  │   162 more, in background   │      shard_00008 … 00169.parquet
+                                  └──────────────┬──────────────┘
+                                                 ▼
+                                  ┌─────────────────────────────┐
+base_data_climbmix/*.parquet   ──►│ 3 scripts.tok_train         ├──► tokenizer/tokenizer.pkl
+  (training shards only)          │   learns the vocabulary     │    tokenizer/token_bytes.pt
+                                  └──────────────┬──────────────┘
+                                                 ▼
+                                  ┌─────────────────────────────┐
+tokenizer/tokenizer.pkl        ──►│ 4 scripts.tok_eval          │    (no files, prints a table)
+base_data_climbmix/               │   measures compression      │
+  shard_00000.parquet             └──────────────┬──────────────┘
+  shard_06542.parquet                            │
+web: GPT-2, GPT-4 tokenizers                     │ wait for step 2
+                                                 ▼
+                                  ┌─────────────────────────────┐
+base_data_climbmix/*.parquet   ──►│ 5 scripts.base_train        ├──► base_checkpoints/d24/
+tokenizer/tokenizer.pkl           │   --depth=24, on 8 GPUs     │      model_<step>.pt
+tokenizer/token_bytes.pt          │   pretraining               │      meta_<step>.json
+web: eval_bundle.zip              └──────────────┬──────────────┘      optim_<step>_rank<0-7>.pt
+                                                 │                   eval_bundle.zip, eval_bundle/
+                                                 ▼
+                                  ┌─────────────────────────────┐
+base_checkpoints/d24/          ──►│ 6 scripts.base_eval         ├──► base_eval/
+  model_<step>.pt                 │   on 8 GPUs                 │      base_model_<step>.csv
+  meta_<step>.json                │   CORE, bits per byte       │
+tokenizer/tokenizer.pkl           └──────────────┬──────────────┘
+tokenizer/token_bytes.pt                         │
+base_data_climbmix/*.parquet                     │
+eval_bundle/                                     │
+                                                 ▼
+                                  ┌─────────────────────────────┐
+base_checkpoints/d24/          ──►│ 7 scripts.chat_sft          ├──► chatsft_checkpoints/d24/
+  model_<step>.pt                 │   on 8 GPUs                 │      model_<step>.pt
+  meta_<step>.json                │   fine-tuning for chat      │      meta_<step>.json
+  optim_<step>_rank<0-7>.pt       └──────────────┬──────────────┘      optim_<step>_rank<0-7>.pt
+tokenizer/tokenizer.pkl                          │                   task_data/
+tokenizer/token_bytes.pt                         │                     <dataset>/<subset>/<split>/
+web: huggingface.co/datasets/                    │                       00000.parquet, …
+  HuggingFaceTB/smol-smoltalk                    │                       manifest.json
+  cais/mmlu, openai/gsm8k                        │
+  allenai/ai2_arc                                │
+  openai/openai_humaneval                        │
+                                                 ▼
+                                  ┌─────────────────────────────┐
+chatsft_checkpoints/d24/       ──►│ 8 scripts.chat_eval -i sft  │    (no files, prints the scores)
+  model_<step>.pt                 │   on 8 GPUs                 │
+  meta_<step>.json                │   ChatCORE benchmarks       │
+tokenizer/tokenizer.pkl           └─────────────────────────────┘
+task_data/
+  mmlu, gsm8k, arc, humaneval
+```
+
+- `<step>` is the number of the last training step. Each of the 8 GPU processes saves its own part of the optimizer state, hence `rank<0-7>`.
+- Steps 6 to 8 aren't told which checkpoint to load. They take the folder with the largest depth (here `d24`) and the highest step in it, so a deeper model left over from an earlier run would be picked instead.
+- Steps 4 and 8 only print their results, and the CSV from step 6 holds only the CORE scores. Save the terminal output if you want to keep the rest.
+- `eval_bundle.zip` is the CORE benchmark data, from `https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip`.
+- On a Mac, `runs/runcpu.sh` makes the same calls with smaller settings, minus steps 2 and 8. The folders are called `d6` instead of `d24`, there is a single `optim_<step>_rank0.pt`, and step 6 downloads the CORE data because step 5 skips that benchmark.
 
 ### 2.2 What to expect on a Mac
 
@@ -541,7 +617,7 @@ The query of "it" is [2, 0] ("where's a noun?") and d = 2:
 | sat | 0 | 0.000 | 1.00 | 1.00 / 22.03 = **0.045** |
 | it | 2 | 1.414 | 4.11 | 4.11 / 22.03 = **0.187** |
 
-The output for "it" is 0.768 · v_cat + 0.045 · v_sat + 0.187 · v_it = [0.77, 0.05, 0.19]: mostly "cat". Section 1 of `python -m tutorial.explore_attention` prints exactly this table.
+The output for "it" is 0.768 · v_cat + 0.045 · v_sat + 0.187 · v_it = [0.77, 0.05, 0.19]: mostly "cat". Section 1 of `python -m tutorials.tutorial_ant.explore_attention` prints exactly this table.
 
 ### 4.5 The same thing with matrices
 
@@ -589,7 +665,7 @@ nanochat goes further with **QK-norm**: it RMS-normalizes every query and key, s
 
 One attention pattern per token is limiting: " it" may need its antecedent, the previous word and the verb all at once. So the C = 384 dimensions are split into H = 6 *heads* of D = 64 dimensions each. Each head has its own slice of W_q, W_k and W_v, computes its own T × T attention matrix, and returns its own 64-dimensional result. The six results are concatenated back into 384 numbers and mixed by an output matrix (`c_proj`, usually written W_o).
 
-Researchers who inspect trained models find specialized heads: *previous-token heads* that always look one step back; *induction heads* that find the previous occurrence of the current token and copy what followed it; heads that track brackets, quotes or syntax. Many heads also park unused attention on the first token, `<|bos|>`, an "attention sink" that acts as a do-nothing default. Once you have trained a model, look for these with `python -m tutorial.explore_attention --source base`.
+Researchers who inspect trained models find specialized heads: *previous-token heads* that always look one step back; *induction heads* that find the previous occurrence of the current token and copy what followed it; heads that track brackets, quotes or syntax. Many heads also park unused attention on the first token, `<|bos|>`, an "attention sink" that acts as a do-nothing default. Once you have trained a model, look for these with `python -m tutorials.tutorial_ant.explore_attention --source base`.
 
 In code, splitting into heads costs nothing. It's a reshape: `.view(B, T, n_head, head_dim)`.
 
@@ -623,24 +699,24 @@ The whole model is in `nanochat/gpt.py`. The shapes below use the Mac configurat
 
 | concept | code | location |
 |---|---|---|
-| hyperparameters | `GPTConfig` | [gpt.py L28–39](../nanochat/gpt.py#L28-L39) |
-| RMSNorm | `norm()` | [gpt.py L42–43](../nanochat/gpt.py#L42-L43) |
-| linear layer (mixed precision) | `Linear` | [gpt.py L45–50](../nanochat/gpt.py#L45-L50) |
-| rotary position embedding | `apply_rotary_emb`, `_precompute_rotary_embeddings` | [gpt.py L57–65](../nanochat/gpt.py#L57-L65), [L270–285](../nanochat/gpt.py#L270-L285) |
-| self-attention | `CausalSelfAttention` | [gpt.py L67–128](../nanochat/gpt.py#L67-L128) |
-| ↳ Q, K, V projections and head split | `c_q`, `c_k`, `c_v`, `.view(B, T, H, D)` | [gpt.py L77–79](../nanochat/gpt.py#L77-L79), [L89–91](../nanochat/gpt.py#L89-L91) |
-| ↳ QK-norm | `norm(q), norm(k)`, `* 1.2` | [gpt.py L102–104](../nanochat/gpt.py#L102-L104) |
-| ↳ softmax(QKᵀ/√d)·V with causal mask | `flash_attn.flash_attn_func(..., causal=True)` | [gpt.py L108–110](../nanochat/gpt.py#L108-L110); Mac fallback in [flash_attention.py L77–136](../nanochat/flash_attention.py#L77-L136) |
-| ↳ merge heads, output projection W_o | `.view(B, T, -1)`, `c_proj` | [gpt.py L125–127](../nanochat/gpt.py#L125-L127) |
-| feed-forward network | `MLP` | [gpt.py L131–141](../nanochat/gpt.py#L131-L141) |
-| Transformer block (pre-norm, residual) | `Block` | [gpt.py L144–153](../nanochat/gpt.py#L144-L153) |
-| token embedding, block stack, output head | `GPT.__init__` | [gpt.py L173–177](../nanochat/gpt.py#L173-L177) |
-| weight initialization | `init_weights` | [gpt.py L203–268](../nanochat/gpt.py#L203-L268) |
-| full forward pass, logits, loss | `GPT.forward` | [gpt.py L459–524](../nanochat/gpt.py#L459-L524) |
-| naive generation | `GPT.generate` | [gpt.py L526–555](../nanochat/gpt.py#L526-L555) |
-| KV cache, sampling, chat generation | `KVCache`, `sample_next_token`, `Engine.generate` | [engine.py L82–275](../nanochat/engine.py#L82-L275) |
-| targets = inputs shifted by one | `row_buffer[:, :-1]`, `row_buffer[:, 1:]` | [dataloader.py L154–155](../nanochat/dataloader.py#L154-L155) |
-| training step | forward, backward, optimizer | [base_train.py L505–540](../scripts/base_train.py#L505-L540) |
+| hyperparameters | `GPTConfig` | [gpt.py L44–65](../../nanochat/gpt.py#L44-L65) |
+| RMSNorm | `norm()` | [gpt.py L71–74](../../nanochat/gpt.py#L71-L74) |
+| linear layer (mixed precision) | `Linear` | [gpt.py L80–86](../../nanochat/gpt.py#L80-L86) |
+| rotary position embedding | `apply_rotary_emb`, `_precompute_rotary_embeddings` | [gpt.py L101–114](../../nanochat/gpt.py#L101-L114), [L425–445](../../nanochat/gpt.py#L425-L445) |
+| self-attention | `CausalSelfAttention` | [gpt.py L121–219](../../nanochat/gpt.py#L121-L219) |
+| ↳ Q, K, V projections and head split | `c_q`, `c_k`, `c_v`, `.view(B, T, H, D)` | [gpt.py L133–135](../../nanochat/gpt.py#L133-L135), [L151–153](../../nanochat/gpt.py#L151-L153) |
+| ↳ QK-norm | `norm(q), norm(k)`, `* 1.2` | [gpt.py L173–178](../../nanochat/gpt.py#L173-L178) |
+| ↳ softmax(QKᵀ/√d)·V with causal mask | `flash_attn.flash_attn_func(..., causal=True)` | [gpt.py L183–190](../../nanochat/gpt.py#L183-L190); Mac fallback in [flash_attention.py L105–206](../../nanochat/flash_attention.py#L105-L206) |
+| ↳ merge heads, output projection W_o | `.view(B, T, -1)`, `c_proj` | [gpt.py L212–218](../../nanochat/gpt.py#L212-L218) |
+| feed-forward network | `MLP` | [gpt.py L225–240](../../nanochat/gpt.py#L225-L240) |
+| Transformer block (pre-norm, residual) | `Block` | [gpt.py L247–258](../../nanochat/gpt.py#L247-L258) |
+| token embedding, block stack, output head | `GPT.__init__` | [gpt.py L288–295](../../nanochat/gpt.py#L288-L295) |
+| weight initialization | `init_weights` | [gpt.py L335–419](../../nanochat/gpt.py#L335-L419) |
+| full forward pass, logits, loss | `GPT.forward` | [gpt.py L656–749](../../nanochat/gpt.py#L656-L749) |
+| naive generation | `GPT.generate` | [gpt.py L753–794](../../nanochat/gpt.py#L753-L794) |
+| KV cache, sampling, chat generation | `KVCache`, `sample_next_token`, `Engine.generate` | [engine.py L131–425](../../nanochat/engine.py#L131-L425) |
+| targets = inputs shifted by one | `row_buffer[:, :-1]`, `row_buffer[:, 1:]` | [dataloader.py L244–245](../../nanochat/dataloader.py#L244-L245) |
+| training step | forward, backward, optimizer | [base_train.py L828–896](../../scripts/base_train.py#L828-L896) |
 
 ### 5.2 The skeleton
 
@@ -684,7 +760,7 @@ class GPTConfig:
     window_pattern: str = "SSSL"
 ```
 
-(Comments rewritten for this tutorial.) `scripts/base_train.py` fills it in from `--depth` in `build_model_meta` ([L129–143](../scripts/base_train.py#L129-L143)): `n_embd = depth × aspect_ratio` (64), rounded up to a multiple of `--head-dim`, and `n_head = n_embd / head_dim`. For `--depth=6 --head-dim=64` that gives n_embd = 384 and n_head = n_kv_head = 6.
+(Comments rewritten for this tutorial.) `scripts/base_train.py` fills it in from `--depth` in `build_model_meta` ([L272–290](../../scripts/base_train.py#L272-L290)): `n_embd = depth × aspect_ratio` (64), rounded up to a multiple of `--head-dim`, and `n_head = n_embd / head_dim`. For `--depth=6 --head-dim=64` that gives n_embd = 384 and n_head = n_kv_head = 6.
 
 ### 5.4 `GPT.__init__`: the parts list
 
@@ -700,11 +776,67 @@ self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)             
 - The vocabulary is padded to a multiple of 64 for efficiency (32,768 already is one); the extra logits are sliced off in `forward`.
 - `wte` and `lm_head` are separate matrices ("untied"). GPT-2 used one matrix for both.
 - The rest of `__init__` creates nanochat's refinements (section 5.12) and precomputes the RoPE tables as *buffers*: tensors that move with the model but aren't trained.
-- **The meta device.** The training script builds the model under `torch.device("meta")`, which records shapes and dtypes but allocates no memory. `model.to_empty(device=...)` then allocates real, uninitialized storage, and `init_weights()` fills it ([base_train.py L145–151](../scripts/base_train.py#L145-L151)). That's why the docstring warns against real computation inside `__init__`.
+- **The meta device.** The training script builds the model under `torch.device("meta")`, which records shapes and dtypes but allocates no memory. `model.to_empty(device=...)` then allocates real, uninitialized storage, and `init_weights()` fills it ([base_train.py L292–302](../../scripts/base_train.py#L292-L302)). That's why the docstring warns against real computation inside `__init__`.
+
+The code above shows only the textbook part. This is everything `__init__` creates, drawn at the point where `forward` uses it. Every ● or ○ is an attribute of `GPT`, labeled with its type and shape: ● is trained by the optimizer, ○ is fixed. Text outside the boxes is computation in `forward`, where `x[t]` is the vector at position *t* and `[:24]` takes its first 24 numbers.
+
+```
+  idx: token ids (B, T)
+             │
+             ▼
+  ┌─────────────────────┐
+  │ ● transformer.wte   │
+  │   Embedding (V, C)  │
+  └──────────┬──────────┘
+             │ norm
+             ▼                 ┌─────────────────┬──────────────────┐
+           smear         ◄─────┤ ● smear_gate    │ ● smear_lambda   │
+             │                 │   Linear 24 → 1 │   Parameter (1,) │
+             │                 └─────────────────┴──────────────────┘
+             │                     gate = smear_lambda · sigmoid(smear_gate(x[t][:24]))
+             │                     x[t] = x[t] + gate · x[t−1]
+             │
+             ├──► x0               kept, so that every layer can blend it back in
+             │
+┌────────────┼───────────────── repeated for each layer i = 0 … n_layer−1 ─────────────────────┐
+│            ▼                 ┌────────────────────────┬────────────────────────┐             │
+│       blend in x0      ◄─────┤ ● resid_lambdas        │ ● x0_lambdas           │             │
+│            │                 │   Parameter (n_layer,) │   Parameter (n_layer,) │             │
+│            │                 └────────────────────────┴────────────────────────┘             │
+│            │                     x = resid_lambdas[i] · x + x0_lambdas[i] · x0               │
+│            ▼                                                                                 │
+│ ┌─────────────────────┐      ┌─────────────────────────┬────────────────┬──────────────────┐ │
+│ │ ● transformer.h     │◄─────┤ ● value_embeds          │ ○ cos, sin     │ ○ window_sizes   │ │
+│ │   n_layer × Block   │      │   Embedding (V, kv_dim) │   RoPE buffers │   list of tuples │ │
+│ │   (attn, then mlp)  │      └─────────────────────────┴────────────────┴──────────────────┘ │
+│ └──────────┬──────────┘          looked up from idx,       rotate q and k   how far back     │
+│            │                     added to v on every       by position      attention looks  │
+│            │                     other layer                                                 │
+│            │                                                                                 │
+│            ├──► x_backout        kept once, after layer n_layer // 2                         │
+└────────────┼─────────────────────────────────────────────────────────────────────────────────┘
+             ▼                 ┌──────────────────┐
+          backout        ◄─────┤ ● backout_lambda │
+             │                 │   Parameter (1,) │
+             │                 └──────────────────┘
+             │                     x = x − backout_lambda · x_backout
+             │ norm
+             ▼
+  ┌─────────────────────┐
+  │ ● lm_head           │
+  │   Linear C → V      │
+  └──────────┬──────────┘
+             ▼
+     logits (B, T, V)
+```
+
+- The boxes on the left are the textbook GPT of section 5.2. On the right, `cos` and `sin` are the RoPE tables (5.8); everything else is a refinement you can skip on a first read (5.12).
+- `value_embeds` has a table for every other layer only, counting back from the last one: layers 1, 3 and 5 in the 6-layer Mac model. `kv_dim` is `n_kv_head × head_dim`, which is 384 here, the same as C.
+- Two plain settings are left out: `config`, and `rotary_seq_len`, the number of positions in the `cos` and `sin` tables (10 × `sequence_len`).
 
 ### 5.5 `GPT.forward`, step by step
 
-Lightly condensed from L459–524, with shapes added:
+Lightly condensed from L656–749, with shapes added:
 
 ```python
 B, T = idx.size()                                              # (32, 512)
@@ -750,7 +882,7 @@ The whole Transformer block in two lines. The sub-layers see a normalized copy; 
 
 ### 5.7 `CausalSelfAttention`: Q, K and V in the flesh
 
-The constructor (L68–82), with sizes for the Mac model:
+The constructor (L122–141), with sizes for the Mac model:
 
 ```python
 self.head_dim = self.n_embd // self.n_head                                    # D = 384 / 6 = 64
@@ -762,7 +894,7 @@ self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)                   # W
 
 One matrix per role holds all the heads side by side: head *h* owns output columns 64·h through 64·h + 63.
 
-The forward pass (L84–128), annotated:
+The forward pass (L143–219), annotated:
 
 ```python
 B, T, C = x.size()                                                    # (32, 512, 384)
@@ -784,7 +916,7 @@ y = self.c_proj(y)                                                    # mix the 
 return y
 ```
 
-Mapping to Part 4: lines 89–91 are q = x·W_q, k = x·W_k, v = x·W_v, plus the split into heads; line 110 is softmax(QKᵀ/√D + mask)·V for all heads at once; lines 126–127 concatenate the heads and apply W_o. `.view()` reinterprets the same memory with a new shape, without copying: the last dimension of 384 is read as 6 × 64.
+Mapping to Part 4: lines 151–153 are q = x·W_q, k = x·W_k, v = x·W_v, plus the split into heads; line 190 is softmax(QKᵀ/√D + mask)·V for all heads at once; lines 216–218 concatenate the heads and apply W_o. `.view()` reinterprets the same memory with a new shape, without copying: the last dimension of 384 is read as 6 × 64.
 
 **What happens inside `flash_attn_func` on a Mac.** `nanochat/flash_attention.py` uses Flash Attention 3, a fused CUDA kernel, on supported NVIDIA GPUs, and falls back to PyTorch's `F.scaled_dot_product_attention` (SDPA) everywhere else, including your Mac:
 
@@ -804,7 +936,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
 
 ### 5.8 Rotary position embeddings (RoPE)
 
-Excerpted from L270–285 and L57–65:
+Excerpted from L425–445 and L101–114:
 
 ```python
 def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
@@ -832,7 +964,7 @@ Design notes:
 
 - RoPE touches only q and k, never v, and nothing is added to the embeddings. GPT-2 instead learned a separate table of position vectors and added it to the token embeddings.
 - `rotary_seq_len = 10 × sequence_len` precomputes more positions than training ever uses; during cached generation, `T0` offsets the angles to the current position.
-- The comment at L58–59 notes that nanochat rotates by −θ, the transpose of the textbook convention. That changes nothing, because only relative angles matter.
+- The comment at L102–103 notes that nanochat rotates by −θ, the transpose of the textbook convention. That changes nothing, because only relative angles matter.
 - Rotations preserve length, so applying QK-norm after RoPE gives the same result as applying it before.
 
 ### 5.9 `MLP`
@@ -866,7 +998,7 @@ class Linear(nn.Linear):
 
 ### 5.11 Inference: `generate`, `Engine` and `KVCache`
 
-`GPT.generate` (L526–555) is the simplest possible sampler. Lightly condensed:
+`GPT.generate` (L753–794) is the simplest possible sampler. Lightly condensed:
 
 ```python
 for _ in range(max_tokens):
@@ -888,11 +1020,11 @@ It is correct, but generating the n-th token costs a full pass over n tokens.
 
 `Engine.generate` in `nanochat/engine.py`, used by `chat_cli` and the evaluations, does it properly:
 
-1. **Prefill.** Run the whole prompt once with a fresh `KVCache`; each layer's attention writes its k and v into the cache (`flash_attn_with_kvcache`, gpt.py L111–123).
+1. **Prefill.** Run the whole prompt once with a fresh `KVCache`; each layer's attention writes its k and v into the cache (`flash_attn_with_kvcache`, gpt.py L191–210).
 2. **Decode.** Feed only the newly sampled token (T = 1). RoPE uses `T0 = kv_cache.get_pos()`, so the new token gets the right angle; its query attends over every cached key; after the last layer, `kv_cache.advance(T)` moves the position forward.
 3. **Tool use.** When the model writes `<|python_start|> … <|python_end|>`, the engine evaluates the expression with a tiny calculator and forces the result back into the token stream between `<|output_start|>` and `<|output_end|>`.
 
-The cache holds keys and values in tensors of shape (n_layer, B, T_max, n_kv_head, D) ([engine.py L82–137](../nanochat/engine.py#L82-L137)). `sample_next_token` (engine.py L140–156) implements temperature and top-k sampling.
+The cache holds keys and values in tensors of shape (n_layer, B, T_max, n_kv_head, D) ([engine.py L131–217](../../nanochat/engine.py#L131-L217)). `sample_next_token` (engine.py L228–249) implements temperature and top-k sampling.
 
 ### 5.12 nanochat's refinements (skip these on a first read)
 
@@ -900,22 +1032,22 @@ Modern tricks layered on top of the textbook design; each takes a few lines.
 
 | refinement | where in gpt.py | what it does |
 |---|---|---|
-| QK-norm, ×1.2 | L102–104 | bounded, stable attention scores (4.6) |
-| logit soft-cap | L511–515 | `15·tanh(logits/15)` keeps logits within (−15, 15) |
-| untied embeddings | L174, L177 | separate input table and output matrix |
-| ReLU² | L139 | MLP activation |
+| QK-norm, ×1.2 | L173–178 | bounded, stable attention scores (4.6) |
+| logit soft-cap | L730–737 | `15·tanh(logits/15)` keeps logits within (−15, 15) |
+| untied embeddings | L289, L295 | separate input table and output matrix |
+| ReLU² | L237 | MLP activation |
 | no biases, no learnable norm parameters | everywhere | fewer parameters, simpler code |
-| sliding windows (`SSSL`) | L287–314 | on GPUs, 3 of every 4 layers attend only to the last quarter of the context (512 of 2,048 tokens); every 4th layer and the last layer see everything. The Mac run uses `L` (full context) everywhere |
-| value embeddings | L192, L93–97 | on alternating layers, a per-token embedding is added to v through a learned gate, giving attention direct access to token identity at every depth |
-| smear | L475–492 | mixes a gated fraction of the previous token's embedding into each position: cheap two-token (bigram) information before any attention happens |
-| `resid_lambdas`, `x0_lambdas` | L182–183, L500 | learned per-layer scalars that rescale the residual stream and blend the initial embedding `x0` back in |
-| backout | L188, L503–507 | subtracts a learned fraction of the mid-network residual stream before the final norm |
-| zero-initialized output projections | L230–232 | the attention and MLP `c_proj` weights start at 0, so every block initially adds nothing and the network starts out as embedding → lm_head. With `lm_head` also initialized tiny (std 0.001), the first predictions are nearly uniform, hence the loss of ≈ ln V at step 0 |
+| sliding windows (`SSSL`) | L447–480 | on GPUs, 3 of every 4 layers attend only to the last quarter of the context (512 of 2,048 tokens); every 4th layer and the last layer see everything. The Mac run uses `L` (full context) everywhere |
+| value embeddings | L319, L155–164 | on alternating layers, a per-token embedding is added to v through a learned gate, giving attention direct access to token identity at every depth |
+| smear | L676–700 | mixes a gated fraction of the previous token's embedding into each position: cheap two-token (bigram) information before any attention happens |
+| `resid_lambdas`, `x0_lambdas` | L302–303, L713 | learned per-layer scalars that rescale the residual stream and blend the initial embedding `x0` back in |
+| backout | L312, L719–725 | subtracts a learned fraction of the mid-network residual stream before the final norm |
+| zero-initialized output projections | L372–374 | the attention and MLP `c_proj` weights start at 0, so every block initially adds nothing and the network starts out as embedding → lm_head. With `lm_head` also initialized tiny (std 0.001), the first predictions are nearly uniform, hence the loss of ≈ ln V at step 0 |
 | Muon optimizer | `nanochat/optim.py` | the 2-D weight matrices in the blocks are updated with Muon (momentum followed by an orthogonalization of the update); embeddings, `lm_head` and scalars use AdamW |
 
 ### 5.13 The training loop
 
-Condensed from base_train.py L505–540:
+Condensed from base_train.py L828–896:
 
 ```python
 for micro_step in range(grad_accum_steps):
@@ -930,7 +1062,7 @@ optimizer.step()                          # update the weights
 model.zero_grad(set_to_none=True)         # clear the gradients for the next step
 ```
 
-Every Transformer is trained by some version of these lines. Note the earlier `model = torch.compile(model, dynamic=False)` (L246): it's why breakpoints inside the model don't fire during normal training (section 1.4).
+Every Transformer is trained by some version of these lines. Note the earlier `model = torch.compile(model, dynamic=False)` (L432): it's why breakpoints inside the model don't fire during normal training (section 1.4).
 
 ### 5.14 nanochat vs. the original Transformer vs. GPT-2
 
@@ -951,9 +1083,9 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 
 ## Part 6: Exercises
 
-1. **Predict, then run.** Before running `python -m tutorial.explore_attention`, compute the softmax weights of section 4.4 by hand. Then predict what happens if the query of "it" is [0, 2] instead, and edit `toy_qkv()` to check. *(Answer: the scores become 0, 2.83, 0, and "sat" wins with weight 0.894.)*
+1. **Predict, then run.** Before running `python -m tutorials.tutorial_ant.explore_attention`, compute the softmax weights of section 4.4 by hand. Then predict what happens if the query of "it" is [0, 2] instead, and edit `toy_qkv()` to check. *(Answer: the scores become 0, 2.83, 0, and "sat" wins with weight 0.894.)*
 
-2. **Shapes in the debugger.** Set a breakpoint at gpt.py line 89 and run the **Tutorial: explore_attention** configuration. Write down the shapes of `x`, `q`, `k`, `v`, and of `y` after line 126, and check that C = n_head × head_dim. *(The script's random model has C = 128 and 4 heads of 32, with T = 10.)*
+2. **Shapes in the debugger.** Set a breakpoint at gpt.py line 151 and run the **Tutorial: explore_attention** configuration. Write down the shapes of `x`, `q`, `k`, `v`, and of `y` after line 216, and check that C = n_head × head_dim. *(The script's random model has C = 128 and 4 heads of 32, with T = 10.)*
 
 3. **Count the parameters.** For depth 6 (C = 384, V = 32,768), derive each count by hand, then compare with the "Parameter counts" table printed at the start of training:
    - `wte` = V × C = 12,582,912, and `lm_head` the same;
@@ -964,11 +1096,11 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 
    Which group is largest, and why does it barely cost any compute? *(Embeddings are lookups: no multiplications.)*
 
-4. **Why does the loss start at 10.40?** Use `init_weights` (L203–268) to explain. *(Hint: what do zero-initialized `c_proj` weights and a tiny `lm_head` imply about the first logits?)*
+4. **Why does the loss start at 10.40?** Use `init_weights` (L335–419) to explain. *(Hint: what do zero-initialized `c_proj` weights and a tiny `lm_head` imply about the first logits?)*
 
 5. **Sampling knobs.** Ask `chat_cli` the same question with `-t 0` (greedy), `-t 0.6` and `-t 1.5`, then with `-k 1` versus `-k 50`. Explain what you see using `sample_next_token` in `engine.py`.
 
-6. **Look at learned attention.** After pretraining, run `python -m tutorial.explore_attention --source base --layer 0`, then `--layer 5`. Find a previous-token head and a head that attends mostly to `<|bos|>`. With `--group dev` installed, add `--plot attention.png` and open the image. Then try a repeated phrase, such as `--text "Harry Potter went to the store. Harry Potter bought milk."`. In later layers, look for a head where tokens in the second sentence attend to the token *after* their first occurrence (the second " Harry" attending to the first " Potter"). That's an induction head, if your model has formed one.
+6. **Look at learned attention.** After pretraining, run `python -m tutorials.tutorial_ant.explore_attention --source base --layer 0`, then `--layer 5`. Find a previous-token head and a head that attends mostly to `<|bos|>`. With `--group dev` installed, add `--plot attention.png` and open the image. Then try a repeated phrase, such as `--text "Harry Potter went to the store. Harry Potter bought milk."`. In later layers, look for a head where tokens in the second sentence attend to the token *after* their first occurrence (the second " Harry" attending to the first " Potter"). That's an induction head, if your model has formed one.
 
 7. **Mini-research: ablations.** Each run takes about 10 minutes with `--num-iterations=500` on an M3 Pro. Compare the final "Validation bpb", and use `--model-tag` to keep runs apart (for example `--model-tag=abl_gelu`). Change one thing at a time, and undo it with `git stash` or `git checkout`. Ideas:
    - replace `F.relu(x).square()` with `F.gelu(x)`;
@@ -1015,7 +1147,7 @@ Every Transformer is trained by some version of these lines. Note the earlier `m
 - Zhang and Sennrich, [Root Mean Square Layer Normalization](https://arxiv.org/abs/1910.07467): RMSNorm.
 - So et al., [Primer](https://arxiv.org/abs/2109.08668): the ReLU² activation.
 - Keller Jordan, [Muon](https://kellerjordan.github.io/posts/muon/): the optimizer used for the weight matrices.
-- nanochat's own guides, linked from the [README](../README.md#guides), and [dev/LOG.md](../dev/LOG.md), the experiment log behind many of the design decisions.
+- nanochat's own guides, linked from the [README](../../README.md#guides), and [dev/LOG.md](../../dev/LOG.md), the experiment log behind many of the design decisions.
 
 ### Glossary
 
