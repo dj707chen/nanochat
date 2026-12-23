@@ -23,6 +23,7 @@ You need Python functions, classes, loops and basic arrays. A **tensor** is a mu
 | [8. Generate text](#8-generate-text) | Inspect probabilities and step through cached inference. |
 | [9. Teach two chat replies](#9-teach-two-chat-replies) | Fine-tune the checkpoint locally and test the actual chat CLI. |
 | [10. Check your understanding](#10-check-your-understanding) | Try small experiments and troubleshoot common errors. |
+| [Speedrun file paths](#speedrun-file-paths) | Trace the eight-GPU recipe from downloads to checkpoints and evaluation results. |
 
 For the shortest working route, do sections 1, 2, 7 and 8. Section 9 is optional. All commands start in the repository root. The line numbers below refer to the annotated files in this checkout. The model computations match [upstream revision 92d63d4](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd). The three Python files in this folder are teaching examples. Keep them with this checkout. Source links are relative to it. In the editor, use **⌘P** and enter a location such as `nanochat/gpt.py:198` if a link opens at the top of a file.
 
@@ -195,9 +196,24 @@ The second sentence replaces both occurrences of `red` with `blue`. The answer a
 
 NanoChat is a **decoder-only Transformer**. The same sequence provides both the context and the positions making predictions. There is no separate encoder or cross-attention to another sequence. If you open [the original Transformer paper](https://arxiv.org/abs/1706.03762), focus first on masked self-attention and the feed-forward layers in the decoder.
 
+### From `GPT.__init__` to a prediction
+
+[`GPT.__init__`](../../nanochat/gpt.py#L207-L258) builds the parts once. [`GPT.forward`](../../nanochat/gpt.py#L551-L638) uses them each time you call the model. Read down the left side of the diagram. The arrows from the right show what each operation needs. The diagram omits the `self.` prefix. For example, look for `self.lm_head` in `GPT` and `self.attn` inside `Block`. The function `norm(x)` applies RMSNorm.
+
+[![NanoChat GPT component diagram. The token embedding feeds the previous-token mix, repeated attention and MLP blocks, a scaled subtraction and the vocabulary head. Dashed arrows carry the saved features x0 and x_backout.](gpt-init.svg)](gpt-init.svg)
+
+[Open the diagram at full size](gpt-init.svg) · [Inspect one block](../../nanochat/gpt.py#L187-L202) · [See how the parameters are initialized](../../nanochat/gpt.py#L260-L333)
+
+**Follow `is` at position 2.** [`smear_gate`](../../nanochat/gpt.py#L574-L581) reads the first 24 features of `is`. The model applies a sigmoid and multiplies by `smear_lambda` to decide how much of `dot` to add. At initialization `smear_lambda` is zero, so this path adds nothing. The mixed sequence becomes `x0`.
+
+**Follow the dashed arrows.** Each layer [mixes the current `x` with that same `x0`](../../nanochat/gpt.py#L600-L612) using its own `resid_lambdas[i]` and `x0_lambdas[i]`. The second saved tensor, `x_backout`, is used only once, [after the last block](../../nanochat/gpt.py#L613-L627). Both saved tensors belong to this forward pass. The learned multipliers persist across calls.
+
 ### Read the forward pass from the outside in
 
-Start at [`GPT.forward` in nanochat/gpt.py:551–638](../nanochat/gpt.py#L551-L638). Calling `model(x, y)` asks PyTorch to invoke this module’s forward pass with `idx=x` and `targets=y`. Inside `GPT.forward`, the name `x` is reused for floating-point vectors. In the training script `x` holds integer IDs. Check the dtype when you change stack frames.
+Calling `model(x, y)` asks PyTorch to invoke this module’s forward pass with `idx=x` and `targets=y`. Inside `GPT.forward`, the name `x` is reused for floating-point vectors. In the training script `x` holds integer IDs. Check the dtype when you change stack frames.
+
+<details>
+<summary>Text version of the forward pass with tensor shapes</summary>
 
 ```text
 token IDs  [B,T]                         optional targets  [B,T]
@@ -220,6 +236,8 @@ logits [B,T,Vocab] ──── with targets ───────────�
     └─ without targets → take final row → select next ID
 ```
 
+</details>
+
 **Shape key.** Each batch contains `B` independent sequences of length `T`. Each position carries `C` features. Attention splits those features across `H` heads of width `D = C / H`. We use `Vocab` for vocabulary size to leave `V` free for the attention values. Indexing starts at zero.
 
 | Stage | Shape | Five-token lab | Text run in section 7 |
@@ -234,11 +252,11 @@ logits [B,T,Vocab] ──── with targets ───────────�
 
 ### How an ID becomes a vector
 
-[`GPT.__init__`](../nanochat/gpt.py#L215-L249) constructs `transformer.wte`, a table with one learned row per token ID, and `transformer.h`, an ordered list of blocks. `self.transformer.wte(idx)` gathers rows. If `idx[0,2] == 3`, position 2 starts with row 3, the embedding for `is`. Larger ID numbers have no special meaning. During backpropagation repeated uses of the same row contribute to the same row’s gradient.
+The [`transformer` module dictionary](../../nanochat/gpt.py#L226-L229) contains `transformer.wte`, a table with one learned row per token ID, and `transformer.h`, an ordered list of blocks. `self.transformer.wte(idx)` gathers rows. If `idx[0,2] == 3`, position 2 starts with row 3, the embedding for `is`. Larger ID numbers have no special meaning. During backpropagation repeated uses of the same row contribute to the same row’s gradient.
 
 At lookup, the two occurrences of `red` start identically. Later, the second can use the previous words. The first can only use itself. A large part of the network’s job is turning the same starting representation into different **contextual representations**.
 
-The output map `lm_head` has independent weights. NanoChat rounds the internal vocabulary up to a multiple of 64, so you will see a message about padding 5 to 64. [The final slice](../nanochat/gpt.py#L620-L627) discards the unused columns before computing loss or returning scores. There are still only five possible answers.
+The output map `lm_head` has independent weights. NanoChat rounds the internal vocabulary up to a multiple of 64, so you will see a message about padding 5 to 64. [The final slice](../../nanochat/gpt.py#L620-L627) discards the unused columns before computing loss or returning scores. There are still only five possible answers.
 
 **Try it.** Break at `gpt.py:572` on the first pass. Evaluate `torch.equal(x[0,0], x[0,3])`. Now inspect `x[0,0]` and `x[0,3]` at line 624 after several updates. What changed between those two lines?
 
@@ -477,6 +495,8 @@ The `.norm()` printed by the debugger summarizes the size of a gradient matrix. 
 [`GPT.setup_optimizer`](../nanochat/gpt.py#L505-L549) groups block matrices for **Muon**, which transforms matrix updates using momentum and approximate orthogonalization. Embeddings, the vocabulary head and special parameters use **AdamW**, which adapts updates using running gradient statistics. [`MuonAdamW.step`](../nanochat/optim.py#L467-L498) dispatches the groups. The simple gradient descent calculation above explains the sign of a derivative. The optimizer determines the actual change to each parameter.
 
 ## 7. Pretrain on text
+
+For an overview of how the full GPU run connects the stages, see the [speedrun file diagram](#speedrun-file-paths). The Mac exercise below uses a smaller model and a separate cache.
 
 The first lab made the answer easy to inspect. Now use the repository’s data loader and training script. This run trains a fresh model with 1,966,134 parameters on 5,120 target tokens. It is large enough to test the pipeline and far too small to teach fluent English.
 
@@ -817,3 +837,62 @@ That trainer loads the larger datasets and packs complete conversations. The 128
 | The generated text is incoherent | Check the target shift, finite loss and saved checkpoint first. Twenty updates on web text are a pipeline check. Use the tiny memorization experiments to observe a clear learned behavior. |
 
 If you can trace a single prediction, you have the core idea. The query at `is` compares with earlier keys. The resulting weights mix values into the current position. Residual additions preserve earlier features, the MLP transforms the combination, and the final head scores possible next tokens. During training the loss sends a signal back through those same operations. During generation the selected token extends the sequence.
+
+## Speedrun file paths
+
+[`runs/speedrun.sh`](../../runs/speedrun.sh#L17-L107) is the full eight-GPU recipe. You can follow the diagram without running it on your Mac. Read down for execution order and across for the files each command uses. The two branches run concurrently until [`wait`](../../runs/speedrun.sh#L55-L79).
+
+[![NanoChat speedrun file flow. The background ClimbMix download overlaps tokenizer training and evaluation. Base training produces a checkpoint used by both base evaluation and chat fine-tuning. Chat evaluation reads the separate SFT checkpoint.](speedrun.svg)](speedrun.svg)
+
+[Open the full-size diagram](speedrun.svg) · [Python environment](../../runs/speedrun.sh#L17-L45) · [Tokenizer stages](../../runs/speedrun.sh#L50-L79) · [Training and evaluation](../../runs/speedrun.sh#L81-L107)
+
+**Follow the weights.** The first file to look for after pretraining is `$HOME/.cache/nanochat/base_checkpoints/d24/model_005568.pt`. Both `scripts.base_eval` and `scripts.chat_sft` read that file. Evaluation writes its scores to a separate CSV. Fine-tuning starts from the weights and writes a new checkpoint under `chatsft_checkpoints/d24/`. The `-i sft` flag tells `scripts.chat_eval` to load that second checkpoint.
+
+**Check the cache before running.** The script sets `NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"` inside the shell, overriding the Mac lab’s directory. Training the tokenizer again can replace the vocabulary used by an older checkpoint. The diagram assumes an empty cache and a successful run. In a shared cache, the [automatic checkpoint selector](../../nanochat/checkpoint_manager.py#L132-L191) prefers the largest numeric depth and then the latest step for that tag. The [data loader](../../nanochat/dataloader.py#L35-L42) also sees any extra shards already present.
+
+<details>
+<summary>Exact inputs and outputs for each command</summary>
+
+Paths in the table are relative to `$HOME/.cache/nanochat/`. A leading `./` marks a repository path. `{r}` is a GPU worker rank from 0 through 7. `{s}` is the final fine-tuning step padded to six digits. The shell uses `python -m` for the first four module calls and `torchrun --standalone --nproc_per_node=8 -m` for the final four.
+
+| Command | Reads | Writes or prints |
+|---|---|---|
+| [Environment setup](../../runs/speedrun.sh#L17-L33) | `./.python-version`, `./pyproject.toml`, `./uv.lock`. If `uv` is missing, the script fetches `https://astral.sh/uv/install.sh`. | Creates the cache directory. Creates or syncs `./.venv/` with the GPU extra and sources `./.venv/bin/activate`. |
+| [`nanochat.dataset -n 8`](../../nanochat/dataset.py#L149-L175) | [ClimbMix shard URLs](../../nanochat/dataset.py#L23-L27) ending in `shard_NNNNN.parquet`. | `base_data_climbmix/shard_00000.parquet` through `shard_00007.parquet` and the validation file `base_data_climbmix/shard_06542.parquet`. |
+| [`nanochat.dataset -n 170 &`](../../nanochat/dataset.py#L90-L122) | Same source. Checks for existing files first. | Adds `base_data_climbmix/shard_00008.parquet` through `shard_00169.parquet`. Each download uses a temporary `.tmp` suffix until complete. The number 170 is the total training shard count requested. |
+| [`scripts.tok_train`](../../scripts/tok_train.py#L18-L106) | Training files from `base_data_climbmix/*.parquet`, stopping at about two billion characters. The [split logic](../../nanochat/dataset.py#L69-L87) holds out the last sorted file. | [`tokenizer/tokenizer.pkl`](../../nanochat/tokenizer.py#L145-L151) maps between text and IDs. `tokenizer/token_bytes.pt` stores the byte counts used to score bits per byte. |
+| [`scripts.tok_eval`](../../scripts/tok_eval.py#L149-L184) | `tokenizer/tokenizer.pkl`, the first row group of each split, examples inside `./scripts/tok_eval.py` and the `gpt2` and `cl100k_base` encodings from tiktoken. | Prints [compression comparisons](../../scripts/tok_eval.py#L251-L255) to the terminal. The reference vocabularies use tiktoken’s own cache. |
+| [`scripts.base_train`](../../scripts/base_train.py#L534-L561) | `base_data_climbmix/*.parquet`, both files under `tokenizer/` and the CORE bundle for [periodic evaluation](../../scripts/base_train.py#L494-L504). | Under `base_checkpoints/d24/`, writes `model_005568.pt`, `meta_005568.json` and `optim_005568_rank{r}.pt`. |
+| [`scripts.base_eval`](../../scripts/base_eval.py#L164-L171) | `base_checkpoints/d24/model_005568.pt` and `meta_005568.json`, both tokenizer files, train and validation shards, and the CORE bundle. | Writes [`base_eval/base_model_005568.csv`](../../scripts/base_eval.py#L245-L265) with task and aggregate CORE scores. Prints samples, bits per byte and CORE. |
+| [`scripts.chat_sft`](../../scripts/chat_sft.py#L100-L162) | Same base weights and metadata, each worker’s optimizer file if present, both tokenizer files and the chat task files below. | Under [`chatsft_checkpoints/d24/`](../../scripts/chat_sft.py#L431-L457), writes `model_{s}.pt`, `meta_{s}.json` and `optim_{s}_rank{r}.pt`. |
+| [`scripts.chat_eval -i sft`](../../scripts/chat_eval.py#L220-L264) | `chatsft_checkpoints/d24/model_{s}.pt` and `meta_{s}.json`, `tokenizer/tokenizer.pkl` and the five benchmark test sets below. | Prints per-task accuracies and ChatCORE. There is no default chat results file. |
+
+**Why `005568`?** With depth 24 and 32,768 vocabulary entries, the [trainer’s sizing rule](../../scripts/base_train.py#L294-L321) counts 729,810,624 parameters in the blocks and output head. The script requests eight training tokens per counted parameter, giving 5,838,484,992 tokens. [Integer division](../../scripts/base_train.py#L385-L399) by 1,048,576 tokens per update gives 5,568 updates. The [checkpoint writer](../../nanochat/checkpoint_manager.py#L41-L62) pads that number to six digits. Rank 0 writes the weights and metadata. Each rank saves its own optimizer file. Fine-tuning [stops when its packed data runs out](../../scripts/chat_sft.py#L287-L303), so its final step can differ.
+
+**Optional output.** The [`screen -L` example](../../runs/speedrun.sh#L6-L11) records terminal output in `./runs/speedrun.log`. An ordinary Bash launch leaves it on the terminal. External experiment logging defaults to `WANDB_RUN=dummy`. The final [`scripts.chat_cli` example](../../runs/speedrun.sh#L106-L107) is commented out.
+
+</details>
+
+<details>
+<summary>Files that training and evaluation download on first use</summary>
+
+**ClimbMix.** Both download commands request files from `https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main/shard_NNNNN.parquet`. The five digits match the local filename.
+
+**Reference tokenizers.** For the compression comparison, tiktoken fetches `vocab.bpe` and `encoder.json` for GPT-2 and `cl100k_base.tiktoken` for the other reference. The locked version caches these under `TIKTOKEN_CACHE_DIR`, then `DATA_GYM_CACHE_DIR` if set instead, or `data-gym-cache/` in the system temporary directory by default. It derives local filenames from the download URLs.
+
+**CORE.** Both base stages call [`evaluate_core`](../../scripts/base_eval.py#L59-L107). The first call downloads `eval_bundle.zip` from [the configured source](../../scripts/base_eval.py#L42-L55) and unpacks `eval_bundle/`. The evaluator reads `eval_bundle/core.yaml`, `eval_bundle/eval_meta_data.csv` and `eval_bundle/eval_data/{dataset_uri}`. The YAML supplies each `dataset_uri`, for example `language_understanding/hellaswag.jsonl`.
+
+**Chat tasks.** The [dataset helper](../../tasks/common.py#L50-L95) replaces the slash in each Hugging Face repository ID with `--`. It caches a `manifest.json` and numbered files such as `00000.parquet` under `task_data/{slug}/{subset}/{split}/`. For example, `task_data/openai--gsm8k/main/train/00000.parquet` supplies math conversations for fine-tuning.
+
+| Path under `task_data/` | Training split | Validation or benchmark split |
+|---|---|---|
+| `HuggingFaceTB--smol-smoltalk/default/` | `train/` | `test/` for SFT validation |
+| `cais--mmlu/all/` | `auxiliary_train/` | `test/` for validation and ChatCORE |
+| `openai--gsm8k/main/` | `train/` | `test/` for validation and ChatCORE |
+| `allenai--ai2_arc/ARC-Easy/` | — | `test/` for ChatCORE |
+| `allenai--ai2_arc/ARC-Challenge/` | — | `test/` for ChatCORE |
+| `openai--openai_humaneval/openai_humaneval/` | — | `test/` for ChatCORE |
+
+[Fine-tuning](../../scripts/chat_sft.py#L174-L189) uses three datasets for training and validation. It also [checks ChatCORE during training](../../scripts/chat_sft.py#L397-L416), so the [five benchmark test sets](../../scripts/chat_eval.py#L179-L190) can already be cached when the final evaluation starts.
+
+</details>

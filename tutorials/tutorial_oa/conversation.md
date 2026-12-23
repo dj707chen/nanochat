@@ -225,3 +225,43 @@ Where those training loops live:
 - **Supervised fine-tuning (SFT)**: [`scripts/chat_sft.py`](../scripts/chat_sft.py#L142), [`loss.backward()`](../scripts/chat_sft.py#L474-L476), [`optimizer.step()`](../scripts/chat_sft.py#L498)
 - **Reinforcement learning (RL)**: [`scripts/chat_rl.py`](../scripts/chat_rl.py#L221), [`loss.backward()`](../scripts/chat_rl.py#L311), [`optimizer.step()`](../scripts/chat_rl.py#L343)
 - **Tutorial scripts**: [`trace.py`](trace.py#L149-L160) and [`fit_chat.py`](fit_chat.py#L47-L60) (which pass `model.parameters()` directly to `torch.optim.AdamW`)
+
+## 8. Mapping the components of `GPT.__init__`
+
+### User
+
+Add a diagram to show the components defined in GPT.**init**, label them with the names, like lm_head, resid_lambdas, smear_gate, smear_lamda ...
+
+### Assistant
+
+I’ll trace `GPT.__init__` and `GPT.forward` together so the diagram uses the exact attribute names and shows where each component acts on the token stream.
+
+I found two tracked copies of the guide. I’ll link both to one diagram and label the learned parameters separately from the settings and position tables. I’ll also show where `x0` and `x_backout` branch off, since those tensors exist only during the forward pass.
+
+The first render shows the token path, the two saved feature paths, and the inputs to attention. I’ll add the connection from the current token to `smear_gate`, then check the labels and shapes against a running instance of the tutorial model.
+
+I found a stray en dash in the installed PyTorch file `sparse.py` at line 155. It prevents the project’s `.venv` from importing PyTorch. I’ll leave that environment untouched and verify the diagram in a temporary environment built from `uv.lock`.
+
+Added the [GPT component diagram](gpt-init.svg) to [section 3 of the tutorial](README.md#3-follow-the-tensors). It uses the exact names from `GPT.__init__` and follows the order in `GPT.forward`.
+
+I verified that the diagram’s calculations reproduced NanoChat’s logits exactly for two-layer and five-layer models. I used a temporary environment because a stray en dash in `sparse.py` at line 155 prevents the project’s `.venv` from importing PyTorch. I left that environment unchanged.
+
+## 9. Following the speedrun files
+
+### User
+
+Create another diagram to show the components that runs/speedrun.sh calls, the input file paths and output file paths of each component
+
+### Assistant
+
+I’ll trace `runs/speedrun.sh` through the Python modules it launches, then check where each stage reads and writes files. I’ll use those paths to label the new diagram alongside the GPT diagram.
+
+The script starts a second download in the background while the tokenizer trains and runs its checks. I’ll show where those paths rejoin and make clear that chat fine-tuning reads the base checkpoint, while the evaluation CSV is a separate result.
+
+I checked the checkpoint names using the trainer’s own sizing code. With the script’s defaults, pretraining ends at step `005568`. The chat checkpoint’s step depends on how the conversations pack into batches, so I’ll mark that part of the filename as variable.
+
+The diagram now distinguishes files from terminal output. `base_eval` writes CORE scores to a CSV, while `tok_eval` and `chat_eval` print their results. I’ll add a copyable path reference for the checkpoint files and downloaded datasets, then verify it against the code.
+
+Added the [speedrun diagram](speedrun.svg) and a [stage-by-stage file reference](README.md#speedrun-file-paths) to both tutorial copies. The diagram shows all eight module calls, the background download, and each stage’s inputs and outputs.
+
+I verified the command order with a dry run and checked the filenames using NanoChat’s checkpoint writer. I didn’t launch the eight-GPU training job.
