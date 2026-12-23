@@ -1,4 +1,6 @@
-# Tutorials
+# Tutorials and Running on Mac
+
+## Tutorials
 
 Asked two leading AI to create tutorial;
 
@@ -7,3 +9,10 @@ so make the links in the respective tutorial working, check out the correspondin
 
 - tutorial_ant
 - tutorial_oa
+
+## Running on Mac
+
+Created `macOnly` branch to stripe away all GPU related code, keep code that are needed for running Mac ARM only.
+
+- Check out `macOnly` branch
+- Run `runs/runmac.sh`
