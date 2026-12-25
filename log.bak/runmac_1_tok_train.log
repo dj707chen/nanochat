@@ -1,0 +1,6 @@
+max_chars: 2,000,000,000
+doc_cap: 10,000
+vocab_size: 32,768
+Training time: 37.14s
+Saved tokenizer encoding to /Users/weiping/.cache/nanochat/tokenizer/tokenizer.pkl
+Saved token_bytes to /Users/weiping/.cache/nanochat/tokenizer/token_bytes.pt

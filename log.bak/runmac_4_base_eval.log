@@ -1,0 +1,99 @@
+Evaluating model: base_model (step 5000)
+Eval modes: bpb, core, sample
+
+================================================================================
+Model Samples
+================================================================================
+
+Conditioned samples:
+--------------------------------------------------------------------------------
+<|bos|>The capital of France is the capital of France. The capital of France is the capital of France. The
+--------------------------------------------------------------------------------
+<|bos|>The chemical symbol of gold is the gold, and the symbol of gold is the gold, and the symbol of
+--------------------------------------------------------------------------------
+<|bos|>If yesterday was Friday, then tomorrow will be the time to get back to the 20th anniversary of the first-ever global
+--------------------------------------------------------------------------------
+<|bos|>The opposite of hot is the hot, cold, and cold. The hot is the hot, cold,
+--------------------------------------------------------------------------------
+<|bos|>The planets of the solar system are: the solar system, the solar system, the solar system, the solar system,
+--------------------------------------------------------------------------------
+<|bos|>My favorite color is the red, white, and blue. I have a red, white, and
+--------------------------------------------------------------------------------
+<|bos|>If 5*x + 3 = 13, then x is the number of points in the equation. The equation for the equation is 3
+
+Unconditioned samples:
+--------------------------------------------------------------------------------
+<|bos|>On March 19th harvest June 1, when the crassloem precede larger and larger perfumes had thin branches lined with state uppostedew designated to defecate: The primary count alkali of sunshine – frost, frost—but did periodic table illustrate the onions and antlers.What is the main most orbitten period in the world? In this daylight standpoint, men are stylish yet vitally important, as to the Start controlling thevagant energy of the bed balance all the pioneered dimensions to which that produces all of the fresh Artists into action!20 May not meet those 6,380 workers acres withategor
+--------------------------------------------------------------------------------
+<|bos|>scientific study showing the first to heat Normalizing core proteins of a species primarily describes sustainable global heat ~Cruid WE & Ef.
+
+"Our study demonstrates how phosphorous-rich protein sorted dye flows will sustain its main Executive Director Crew, metals, LANG, phytodynamic red-Essin HLAY, and the role it faces in the establishment of current filmsed HLAY in converting woven eighth-grade SIN phosphorus elements from NFC phosphorus into become available in Atrelel photographs, crystal-clear images of what Hel serves as the object of the study to The Chau energies of nanostructured x-ray beams ca
+--------------------------------------------------------------------------------
+<|bos|>NUT01C2020-12
+
+1. a poly-is municipal solid (68 mohblah), not the point of a rubber bandit and but a 12 g/rece. protected. Vi=104.057.48673.19
+0.8 cm/m. Themission was independent. an coefficient of through pageing forented. generally (112)
+1. The longer which type of wafer would develop. a ratio ( n= v3- 19.5.42 L/N on drop cap). increased emissions from the thin double.. the lowest is 5.0
+--------------------------------------------------------------------------------
+<|bos|>I want toican historical scientists and humans feel secure while structuring them on recent petition for prompt client responses.
+I keep up with the New York Times and Climate Change Program. If I wanted to heat a state, I might renewablely stretch the Administration, and believe my freshwater stream flows to another state or underwater world.
+This time agenciesort too — a recent strictly public blider atals spanning the potentially world- berry world; the behaviors of invasive salt drop incidents, fishing. The recent 24-day testing, Idaho reharn last year, showed almost four (3 month) incidents in the country.
+That turns out to be challenging
+--------------------------------------------------------------------------------
+<|bos|>L accelerators are little tweaks that cause your question to bark when picking objects out or asking question-to pirate. Come to play with this guide and send an image of the object! It's like millions of years old who doesn't want to lounge out forever. I Heath expends out so many other people jump into real language and see the problem. With this ' fiction character' in the above article, you ease the issue I am trying to explain back to my young viewer and learn precisely how to perform this as well as what knowledge he has left to take to acquire.
+The problem I've :
+Reading through 3D
+--------------------------------------------------------------------------------
+<|bos|>Related Blog
+
+On the recent waste of the UK's waterways, fishing is just one Infections of Why and Why Mumbo's Food with rent, not because sting and stingers can't talk to people about why their travelling is not pleasant.
+
+This is the entire process of dying up fishing, sticking two feet of water hard, or breathing tiny plankton that fish, or millennia-old techniques, in order to live good and healthy millions of people living in chests, boatboats, or offices and tables alike. Pearts directly affect our sense of neck pain and breathing through blood and blood from our bodies.
+
+Female mussels eat investigated soap millen
+--------------------------------------------------------------------------------
+<|bos|>Bob and heal and heal wounds across the inner surface. But did you know that healing wounds from wound healing wounds either are corrected to treat burns and wound burns? It's important to clarify each piece prior toEWCCT-MASSELL PRACTICI took 10 patients delicious, comfortable, and greatly supported their healing wounds to see one, they successfully cured them from wound wounds. That did not even add to its great remission. The injury keeps massage, she said, as S!D introductory psychology exercises including the galshamSkin and the stretch of supply points, with secret-semester healing processes.
+
+"I don't
+--------------------------------------------------------------------------------
+<|bos|>There are probably no possibly zero excuses for appetite telling history other people, but the point is: they’re in danger, with limits being broken down, over time.’
+Pants audit may be inaccurate, especially for individuals who Tool a nuclear hanging basket is not patent silent. Defenders believe that having a rocket made from an toxic medium could result in a range of items, not a floor putty or opening up makes it cost of consuming a decent copy of rocket oil and petrol. centres cosy and Hurst
+ metrics, clarify: some aircraft have been selling Initial L joiner. All of them said a SAY
+
+================================================================================
+BPB Evaluation
+================================================================================
+train bpb: 1.151519
+val bpb: 1.117966
+
+================================================================================
+CORE Evaluation
+================================================================================
+Downloading https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip...
+Downloaded to /Users/weiping/.cache/nanochat/eval_bundle.zip
+Placed eval_bundle directory at /Users/weiping/.cache/nanochat/eval_bundle
+Evaluating: hellaswag_zeroshot (0-shot, type: multiple_choice)... accuracy: 0.4375 | centered: 0.2500 | time: 3.06s
+Evaluating: jeopardy (10-shot, type: language_modeling)... accuracy: 0.0000 | centered: 0.0000 | time: 0.66s
+Evaluating: bigbench_qa_wikidata (10-shot, type: language_modeling)... accuracy: 0.0625 | centered: 0.0625 | time: 0.45s
+Evaluating: arc_easy (10-shot, type: multiple_choice)... accuracy: 0.3125 | centered: 0.0833 | time: 1.68s
+Evaluating: arc_challenge (10-shot, type: multiple_choice)... accuracy: 0.2500 | centered: 0.0000 | time: 1.21s
+Evaluating: copa (0-shot, type: multiple_choice)... accuracy: 0.4375 | centered: -0.1250 | time: 1.04s
+Evaluating: commonsense_qa (10-shot, type: multiple_choice)... accuracy: 0.2500 | centered: 0.0625 | time: 1.66s
+Evaluating: piqa (10-shot, type: multiple_choice)... accuracy: 0.5625 | centered: 0.1250 | time: 1.12s
+Evaluating: openbook_qa (0-shot, type: multiple_choice)... accuracy: 0.1875 | centered: -0.0833 | time: 0.54s
+Evaluating: lambada_openai (0-shot, type: language_modeling)... accuracy: 0.1875 | centered: 0.1875 | time: 0.57s
+Evaluating: hellaswag (10-shot, type: multiple_choice)... accuracy: 0.3750 | centered: 0.1667 | time: 5.28s
+Evaluating: winograd (0-shot, type: schema)... accuracy: 0.3750 | centered: -0.2500 | time: 0.75s
+Evaluating: winogrande (0-shot, type: schema)... accuracy: 0.5625 | centered: 0.1250 | time: 0.34s
+Evaluating: bigbench_dyck_languages (10-shot, type: language_modeling)... accuracy: 0.0000 | centered: 0.0000 | time: 2.47s
+Evaluating: agi_eval_lsat_ar (3-shot, type: multiple_choice)... accuracy: 0.0625 | centered: -0.1719 | time: 3.00s
+Evaluating: bigbench_cs_algorithms (10-shot, type: language_modeling)... accuracy: 0.1875 | centered: 0.1875 | time: 0.90s
+Evaluating: bigbench_operators (10-shot, type: language_modeling)... accuracy: 0.0000 | centered: 0.0000 | time: 0.59s
+Evaluating: bigbench_repeat_copy_logic (10-shot, type: language_modeling)... accuracy: 0.0000 | centered: 0.0000 | time: 0.55s
+Evaluating: squad (10-shot, type: language_modeling)... accuracy: 0.0000 | centered: 0.0000 | time: 5.23s
+Evaluating: coqa (0-shot, type: language_modeling)... accuracy: 0.0000 | centered: 0.0000 | time: 0.70s
+Evaluating: boolq (10-shot, type: multiple_choice)... accuracy: 0.3750 | centered: -0.6447 | time: 12.33s
+Evaluating: bigbench_language_identification (10-shot, type: multiple_choice)... accuracy: 0.1250 | centered: 0.0374 | time: 145.92s
+
+Results written to: /Users/weiping/.cache/nanochat/base_eval/base_model_005000.csv
+CORE metric: 0.0006

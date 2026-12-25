@@ -1,0 +1,13 @@
+Downloading 9 shards using 4 workers...
+Target directory: /Users/weiping/.cache/nanochat/base_data_climbmix
+
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00000.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00001.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00002.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00003.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00004.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00005.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00006.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_00007.parquet (already exists)
+Skipping /Users/weiping/.cache/nanochat/base_data_climbmix/shard_06542.parquet (already exists)
+Done! Downloaded: 9/9 shards to /Users/weiping/.cache/nanochat/base_data_climbmix
