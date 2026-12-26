@@ -30,15 +30,15 @@ class MockModel:
     This ensures that with temperature > 0, different samples should
     (with very high probability) produce different tokens.
     """
-    def __init__(self, vocab_size=262):  # 256 bytes + 6 special tokens
+    def __init__(self, vocab_size: int = 262) -> None:  # 256 bytes + 6 special tokens
         self.vocab_size = vocab_size
         self.config = MockConfig()
         self._device = torch.device("cpu")
 
-    def get_device(self):
+    def get_device(self) -> torch.device:
         return self._device
 
-    def forward(self, ids, kv_cache=None):
+    def forward(self, ids: torch.Tensor, kv_cache: KVCache | None = None) -> torch.Tensor:
         """Return uniform logits so sampling is spread across vocab."""
         """[Codex] Simulate the position change from a whole model call. Returning equal logits
             removes all learned preferences and saves the cost of running Transformer layers."""
@@ -56,11 +56,11 @@ class ByteTokenizer:
     Simple byte-level tokenizer for testing.
     Tokens 0-255 are raw bytes, 256+ are special tokens.
     """
-    def __init__(self):
+    def __init__(self) -> None:
         # Special tokens start at 256
         """[Codex] Reserve IDs above the byte range for control tokens. This separates test inputs
             from engine signals without reading a trained BPE vocabulary from disk."""
-        self._special_tokens = {
+        self._special_tokens: dict[str, int] = {
             "<|python_start|>": 256,
             "<|python_end|>": 257,
             "<|output_start|>": 258,
@@ -70,19 +70,19 @@ class ByteTokenizer:
         }
         self._bos = 261
 
-    def encode_special(self, s):
+    def encode_special(self, s: str) -> int:
         return self._special_tokens[s]
 
-    def get_bos_token_id(self):
+    def get_bos_token_id(self) -> int:
         return self._bos
 
-    def encode(self, s, prepend=None):
+    def encode(self, s: str, prepend: int | None = None) -> list[int]:
         tokens = list(s.encode("utf-8"))  # bytes 0-255
         if prepend is not None:
             tokens = [prepend] + tokens
         return tokens
 
-    def decode(self, tokens):
+    def decode(self, tokens: list[int]) -> str:
         # Filter out special tokens before decoding
         """[Codex] Synthetic samples can contain control IDs and incomplete UTF-8.
             Filter the former and allow replacement characters so decoding arbitrary random
@@ -90,7 +90,7 @@ class ByteTokenizer:
         byte_tokens = [t for t in tokens if t < 256]
         return bytes(byte_tokens).decode("utf-8", errors="replace")
 
-def test_kv_cache_basic():
+def test_kv_cache_basic() -> None:
     """Test basic KVCache functionality for FA3."""
     batch_size = 2
     num_heads = 3
@@ -134,7 +134,7 @@ def test_kv_cache_basic():
     assert v_layer0.shape == (batch_size, seq_len, num_heads, head_dim)
 
 
-def test_kv_cache_prefill():
+def test_kv_cache_prefill() -> None:
     """Test KVCache.prefill() copies data correctly."""
     batch_size = 1
     num_heads = 4
@@ -172,7 +172,7 @@ def test_kv_cache_prefill():
     assert (dst_cache.v_cache[0, 0, :16, :, :] == 2.0).all()
 
 
-def test_multi_sample_first_token_diversity():
+def test_multi_sample_first_token_diversity() -> None:
     """
     Test that when generating multiple samples, each sample gets an independently
     sampled first token (not a broadcast of the same token to all rows).
@@ -196,7 +196,7 @@ def test_multi_sample_first_token_diversity():
     # Collect the first generated token from each sample
     """[Codex] Stop after the first column. This isolates the transition from a shared prompt to
         independent samples and avoids paying for the rest of the decode loop."""
-    first_tokens = []
+    first_tokens: list[int] = []
     gen = engine.generate(
         prompt_tokens,
         num_samples=num_samples,
@@ -217,7 +217,7 @@ def test_multi_sample_first_token_diversity():
     )
 
 
-def test_seed_reproducibility():
+def test_seed_reproducibility() -> None:
     """Same seed must produce identical output."""
     model = MockModel()
     engine = Engine(model, ByteTokenizer())
@@ -232,7 +232,7 @@ def test_seed_reproducibility():
         assert r1 == r2 == r3, "Same seed must produce identical output for the same prompt."
 
 
-def test_temperature_zero_determinism():
+def test_temperature_zero_determinism() -> None:
     """Temperature=0 is deterministic regardless of seed."""
     model = MockModel()
     engine = Engine(model, ByteTokenizer())
@@ -246,7 +246,7 @@ def test_temperature_zero_determinism():
     assert r1 == r2 == r3, "Temperature=0 must result in the same output for the same prompt regardless of seed."
 
 
-def test_max_tokens_respected():
+def test_max_tokens_respected() -> None:
     """Generation stops at max_tokens limit."""
     model = MockModel()
     engine = Engine(model, ByteTokenizer())
@@ -260,7 +260,7 @@ def test_max_tokens_respected():
         assert num_generated_tokens <= max_tokens, f"Generated {num_generated_tokens} tokens, expected max_tokens={max_tokens} or less."
 
 
-def test_num_samples_count():
+def test_num_samples_count() -> None:
     """num_samples=N produces exactly N sequences."""
     model = MockModel()
     engine = Engine(model, ByteTokenizer())
@@ -273,7 +273,7 @@ def test_num_samples_count():
         assert len(results) == num_samples, f"Expected {num_samples} sequences from {num_samples} samples, got {len(results)}"
 
 
-def test_different_seeds_introduce_variation_when_temperature_nonzero():
+def test_different_seeds_introduce_variation_when_temperature_nonzero() -> None:
     """With temperature > 0, different seeds should introduce sampling variation."""
     model = MockModel()
     engine = Engine(model, ByteTokenizer())

@@ -12,7 +12,9 @@ import argparse
 import time
 import requests
 import pyarrow.parquet as pq
+from collections.abc import Iterator
 from multiprocessing import Pool
+from typing import Callable, Literal
 
 from nanochat.common import get_base_dir
 
@@ -22,14 +24,17 @@ from nanochat.common import get_base_dir
 # The URL on the internet where the data is hosted and downloaded from on demand
 BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main"
 MAX_SHARD = 6542 # the last datashard is shard_06542.parquet
-index_to_filename = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
+index_to_filename: Callable[[int], str] = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
 base_dir = get_base_dir()
 DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
 
 # -----------------------------------------------------------------------------
 # These functions are useful utilities to other modules, can/should be imported
 
-def list_parquet_files(data_dir=None, warn_on_legacy=False):
+def list_parquet_files(
+    data_dir: str | os.PathLike[str] | None = None,
+    warn_on_legacy: bool = False,
+) -> list[str]:
     """ Looks into a data dir and returns full paths to all parquet files. """
     data_dir = DATA_DIR if data_dir is None else data_dir
 
@@ -66,7 +71,7 @@ def list_parquet_files(data_dir=None, warn_on_legacy=False):
     parquet_paths = [os.path.join(data_dir, f) for f in parquet_files]
     return parquet_paths
 
-def parquets_iter_batched(split, start=0, step=1):
+def parquets_iter_batched(split: Literal["train", "val"], start: int = 0, step: int = 1) -> Iterator[list[str]]:
     """
     Iterate through the dataset, in batches of underlying row_groups for efficiency.
     - split can be "train" or "val". the last parquet file will be val.
@@ -83,11 +88,11 @@ def parquets_iter_batched(split, start=0, step=1):
             documents without requiring all shards to fit in RAM."""
         for rg_idx in range(start, pf.num_row_groups, step):
             rg = pf.read_row_group(rg_idx)
-            texts = rg.column('text').to_pylist()
+            texts: list[str] = rg.column('text').to_pylist()
             yield texts
 
 # -----------------------------------------------------------------------------
-def download_single_file(index):
+def download_single_file(index: int) -> bool:
     """ Downloads a single file index, with some backoff """
 
     # Construct the local filepath for this file and skip if it already exists

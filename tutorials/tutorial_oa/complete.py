@@ -12,7 +12,7 @@ from nanochat.engine import Engine
 """[Codex] The extra pass for inspecting logits and the decoding loop both run without a backward
     graph. This reduces memory even though eval mode is also set on the model."""
 @torch.inference_mode()
-def main():
+def main() -> None:
     """[Codex] Keep the checkpoint identity fixed while changing prompt or sampling temperature.
         This isolates decoding choices from differences in the learned weights."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -34,7 +34,7 @@ def main():
     """[Codex] Prefix the beginning-of-sequence ID used during training.
         Limit by token count because one word can span several pieces. The uncached smear
         operation needs at least two IDs."""
-    ids = tok.encode(args.prompt, prepend=tok.get_bos_token_id())
+    ids: list[int] = tok.encode(args.prompt, prepend=tok.get_bos_token_id())
     if len(ids) < 2 or len(ids) >= model.config.sequence_len:
         parser.error("Use a nonempty prompt that leaves room in the training context.")
     print("Prompt IDs", ids)
@@ -42,10 +42,10 @@ def main():
 
     """[Codex] Wrap the list to form a batch of one. The forward pass scores all T positions,
         allocating T*vocab logits even though only the last row predicts the next token."""
-    logits = model(torch.tensor([ids], device=device))
+    logits: torch.Tensor = model(torch.tensor([ids], device=device))
     """[Codex] Normalize across the vocabulary only for that last position. This distribution is
         independent of the temperature used for the separate generation below."""
-    p = logits[0, -1].softmax(dim=-1)
+    p: torch.Tensor = logits[0, -1].softmax(dim=-1)
     print("Logits shape", tuple(logits.shape))
     print("Top five next tokens before temperature scaling")
     """[Codex] topk selects five candidates without sorting the whole vocabulary.

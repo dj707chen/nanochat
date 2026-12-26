@@ -37,24 +37,40 @@ Examples:
 import argparse
 import json
 import time
+from typing import TypedDict
+
 import torch
 
 from nanochat.common import compute_init, compute_cleanup, autodetect_device_type, get_peak_bandwidth, get_peak_flops
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
+from nanochat.gpt import GPT
+from nanochat.tokenizer import RustBPETokenizer
 
 # -----------------------------------------------------------------------------
 # Measurement
 # (the architecture-side cost accounting - FLOPs, KV cache bytes - lives on the
 # GPT model itself: estimate_decode_flops, estimate_prefill_flops, kv_bytes_per_token, kv_read_bytes)
 
-def weight_bytes(model):
+def weight_bytes(model: GPT) -> int:
     """Bytes of parameters as stored (each decode step reads all of them)."""
     """[Codex] Sum each parameter's actual storage. Mixed precision makes multiplying the total
         parameter count by one assumed element size inaccurate."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
-def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
+class GenerationTiming(TypedDict):
+    ttft: float
+    step_times: list[float]
+    peak_vram: int
+
+
+def bench_generate(
+    engine: Engine,
+    prompt_tokens: list[int],
+    batch_size: int,
+    decode_tokens: int,
+    temperature: float,
+) -> GenerationTiming:
     """Run one timed generation. Returns dict of measurements."""
     device = engine.model.get_device()
     """[Codex] Synchronize around measurements so wall time includes completed CUDA work.
@@ -76,7 +92,7 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
     ttft = time.perf_counter() - t_start
 
     # Every subsequent next() is one decode step for all rows.
-    step_times = []
+    step_times: list[float] = []
     """[Codex] Each later yield supplies one token per batch row. Synchronizing every step makes
         latency visible but limits overlap compared with an untimed server."""
     while True:
@@ -89,9 +105,9 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
         step_times.append(time.perf_counter() - t0)
 
     peak_vram = torch.cuda.max_memory_allocated(device)
-    return dict(ttft=ttft, step_times=step_times, peak_vram=peak_vram)
+    return {"ttft": ttft, "step_times": step_times, "peak_vram": peak_vram}
 
-def build_prompt(tokenizer, num_tokens):
+def build_prompt(tokenizer: RustBPETokenizer, num_tokens: int) -> list[int]:
     """A natural-language prompt of exactly num_tokens tokens (random ids would
     do for speed, but a real prompt keeps argmax decoding from degenerating)."""
     paragraph = ("The history of science is the study of the development of science, "
@@ -106,7 +122,7 @@ def build_prompt(tokenizer, num_tokens):
 
 # -----------------------------------------------------------------------------
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Inference benchmark")
     parser.add_argument("-i", "--source", type=str, default="base", help="Checkpoint source: base|mid|sft")
     parser.add_argument("-g", "--model-tag", type=str, default=None, help="Model tag to load")
@@ -135,7 +151,7 @@ def main():
     prompt_len = min(args.prompt_tokens, max_prompt)
     if prompt_len < args.prompt_tokens:
         print(f"note: clamping prompt to {prompt_len} tokens so prompt+decode fits sequence_len={config.sequence_len}")
-    prompt_tokens = build_prompt(tokenizer, prompt_len)
+    prompt_tokens: list[int] = build_prompt(tokenizer, prompt_len)
 
     # ------------------------------------------------------------------------
     # Static card: inference cost implied by the architecture, before measuring
@@ -162,7 +178,7 @@ def main():
           f"depth {config.n_layer}, dim {config.n_embd}, heads {config.n_head}, kv heads {config.n_kv_head} (GQA)")
     print(f"GPU: {device_name} | peak bandwidth {peak_bw/1e12:.2f} TB/s | peak compute {peak_flops/1e12:.0f} TFLOPS | VRAM {total_vram/2**30:.0f} GiB")
     print("-" * 100)
-    dtype_counts = {}
+    dtype_counts: dict[str, int] = {}
     for p in model.parameters():
         dtype_name = str(p.dtype).replace("torch.", "")
         dtype_counts[dtype_name] = dtype_counts.get(dtype_name, 0) + p.numel()

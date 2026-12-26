@@ -11,9 +11,10 @@ if __name__ == "__main__":  # [Codex] CPU debugger settings, applied before torc
     os.environ["NANOCHAT_DTYPE"] = "float32"
 
 import torch
+from torch import Tensor
 
 from nanochat.engine import KVCache
-from nanochat.gpt import GPT, GPTConfig, apply_rotary_emb, norm
+from nanochat.gpt import CausalSelfAttention, GPT, GPTConfig, apply_rotary_emb, norm
 
 
 """[Codex] The list index is the token ID. Each color has exactly one ID so the two versions of "is"
@@ -21,7 +22,11 @@ from nanochat.gpt import GPT, GPTConfig, apply_rotary_emb, norm
 WORDS = ["red", "blue", "dot", "is", "."]
 
 
-def inspect_attention(attn, inputs, output):
+def inspect_attention(
+    attn: CausalSelfAttention,
+    inputs: tuple[Tensor, Tensor | None, tuple[Tensor, Tensor], tuple[int, int], KVCache | None],
+    output: Tensor,
+) -> None:
     """A forward hook. Reconstruct block 0's attention and check its actual output."""
     """[Codex] PyTorch calls this hook after attention returns. Reuse the actual normalized inputs
         and position angles so the only difference under test is how we compute attention."""
@@ -33,9 +38,9 @@ def inspect_attention(attn, inputs, output):
     """[Codex] A query describes what this position is looking for, a key describes what a source
         can match, and a value carries its message. Each view splits 32 channels into two
         16-channel heads without copying the projections."""
-    q = attn.c_q(x).view(B, T, H, D)
-    k = attn.c_k(x).view(B, T, H, D)
-    v = attn.c_v(x).view(B, T, H, D)
+    q: Tensor = attn.c_q(x).view(B, T, H, D)
+    k: Tensor = attn.c_k(x).view(B, T, H, D)
+    v: Tensor = attn.c_v(x).view(B, T, H, D)
     """[Codex] Rotate queries and keys to encode relative positions.
         RMS normalization limits variation in their lengths. Scaling both by 1.2 multiplies the
         resulting scores by 1.44."""
@@ -51,7 +56,7 @@ def inspect_attention(attn, inputs, output):
     """[Codex] True marks a forbidden column here. Mask before softmax so exp(-inf) contributes
         exactly zero and the visible columns still sum to one."""
     future = torch.ones(T, T, dtype=torch.bool).triu(diagonal=1)
-    weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1)
+    weights: Tensor = scores.masked_fill(future, -torch.inf).softmax(dim=-1)
     """[Codex] Every row now mixes the source values.
         Transposing the result puts heads next to their own token again. contiguous() may copy
         the data so view can join those features."""
@@ -70,12 +75,12 @@ def inspect_attention(attn, inputs, output):
 """[Codex] Evaluation needs no derivatives. Inference mode avoids building the backward graph and
     retaining its intermediate tensors during these extra checks."""
 @torch.inference_mode()
-def check_predictions(model, x):
+def check_predictions(model: GPT, x: Tensor) -> None:
     model.eval()
     """[Codex] Keep the hook for just one forward pass. It repeats all three projections and forms
         the full score table, and its assumptions would be wrong during cached decoding."""
     hook = model.transformer.h[0].attn.register_forward_hook(inspect_attention)
-    logits = model(x)
+    logits: Tensor = model(x)
     hook.remove()
     print("Logits shape:", tuple(logits.shape))
     """[Codex] Index 2 is "is" in both rows. This softmax runs over the five possible next tokens.
@@ -108,7 +113,7 @@ def check_predictions(model, x):
     print("Cached and full predictions agree at 'is'. Cache length:", cache.get_pos())
 
 
-def main():
+def main() -> None:
     """[Codex] A fixed seed makes repeated runs easier to compare. With these small matrices the
         work of coordinating CPU threads can exceed the arithmetic they would share."""
     """[me, GPT6.1 Terra] It means that splitting a small matrix calculation across multiple CPU threads can take more time to coordinate than the calculation itself takes.
@@ -122,8 +127,8 @@ def main():
     """[Codex] Shift each five-token row by one to create four supervised predictions in one pass.
         Slicing leaves gaps between rows, so make dense copies for the later flattening in the
         loss."""
-    x = rows[:, :-1].contiguous()
-    y = rows[:, 1:].contiguous()
+    x: Tensor = rows[:, :-1].contiguous()
+    y: Tensor = rows[:, 1:].contiguous()
     print("Inputs:", x, "Targets:", y, sep="\n")
     """[Codex] Two layers let us inspect both kinds of block. Layer 0 uses projected values alone
         and layer 1 also gets learned value embeddings. L gives both the full causal prefix."""
@@ -143,7 +148,7 @@ def main():
     """[Codex] Reusing two examples isolates memorization from generalization and avoids disk I/O.
         One mean loss covers both rows and all four target positions per row."""
     for step in range(40):
-        loss = model(x, y)
+        loss: Tensor = model(x, y)
         """[Codex] Autograd follows the forward graph backward and adds derivatives into each
             parameter's .grad buffer. No parameter has changed yet."""
         loss.backward()
@@ -151,6 +156,7 @@ def main():
             itself gets a gradient. Inspect just a few updates because computing norms and
             printing cost time."""
         if step in (0, 1, 9, 39):
+            assert attn.c_proj.weight.grad is not None and attn.c_q.weight.grad is not None
             print(f"Before update {step + 1:2d}  loss={loss.item():.5f}  "
                   f"||grad c_proj||={attn.c_proj.weight.grad.norm():.6f}  "
                   f"||grad c_q||={attn.c_q.weight.grad.norm():.6f}")

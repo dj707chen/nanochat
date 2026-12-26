@@ -5,28 +5,30 @@ import os
 import re
 import json
 import logging
+from typing import Any, Literal
+
 import torch
 
 from nanochat.common import get_base_dir
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import get_tokenizer
+from nanochat.tokenizer import RustBPETokenizer, get_tokenizer
 from nanochat.common import setup_default_logging
 
 # Set up logging
 setup_default_logging()
 logger = logging.getLogger(__name__)
-def log0(message):
+def log0(message: str) -> None:
     if int(os.environ.get('RANK', 0)) == 0:
         logger.info(message)
 
-def _patch_missing_config_keys(model_config_kwargs):
+def _patch_missing_config_keys(model_config_kwargs: dict[str, Any]) -> None:
     """Add default values for new config keys missing in old checkpoints."""
     # Old models were trained with full context (no sliding window)
     if "window_pattern" not in model_config_kwargs:
         model_config_kwargs["window_pattern"] = "L"
         log0(f"Patching missing window_pattern in model config to 'L'")
 
-def _patch_missing_keys(model_data, model_config):
+def _patch_missing_keys(model_data: dict[str, torch.Tensor], model_config: GPTConfig) -> None:
     """Add default values for new parameters that may be missing in old checkpoints."""
     n_layer = model_config.n_layer
     # resid_lambdas defaults to 1.0 (identity scaling)
@@ -38,7 +40,14 @@ def _patch_missing_keys(model_data, model_config):
         model_data["x0_lambdas"] = torch.zeros(n_layer)
         log0(f"Patching missing x0_lambdas in model data to 0.0")
 
-def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
+def save_checkpoint(
+    checkpoint_dir: str | os.PathLike[str],
+    step: int,
+    model_data: dict[str, torch.Tensor],
+    optimizer_data: dict[str, Any] | None,
+    meta_data: dict[str, Any],
+    rank: int = 0,
+) -> None:
     """[Codex] All workers hold the same model weights after synchronization. Only rank zero writes
         that large shared file, avoiding duplicate disk traffic and conflicting writes."""
     if rank == 0:
@@ -62,10 +71,16 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
         torch.save(optimizer_data, optimizer_path)
         logger.info(f"Saved optimizer state to: {optimizer_path}")
 
-def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
+def load_checkpoint(
+    checkpoint_dir: str | os.PathLike[str],
+    step: int,
+    device: torch.device | str,
+    load_optimizer: bool = False,
+    rank: int = 0,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any] | None, dict[str, Any]]:
     # Load the model state
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
-    model_data = torch.load(model_path, map_location=device)
+    model_data: dict[str, torch.Tensor] = torch.load(model_path, map_location=device)
     # Load the optimizer state if requested
     """[Codex] Only load the optimizer when continuing training. Skipping these tensors saves both
         read bandwidth and the memory needed to hold the moment buffers."""
@@ -76,11 +91,16 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     # Load the metadata
     meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
     with open(meta_path, "r", encoding="utf-8") as f:
-        meta_data = json.load(f)
+        meta_data: dict[str, Any] = json.load(f)
     return model_data, optimizer_data, meta_data
 
 
-def build_model(checkpoint_dir, step, device, phase):
+def build_model(
+    checkpoint_dir: str | os.PathLike[str],
+    step: int,
+    device: torch.device,
+    phase: Literal["train", "eval"],
+) -> tuple[GPT, RustBPETokenizer, dict[str, Any]]:
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -129,14 +149,14 @@ def build_model(checkpoint_dir, step, device, phase):
     return model, tokenizer, meta_data
 
 
-def find_largest_model(checkpoints_dir):
+def find_largest_model(checkpoints_dir: str | os.PathLike[str]) -> str:
     """[Codex] Numeric depth wins over lexical sort, so d12 outranks d8. Pass a tag explicitly when
         several experiments share a directory to avoid an unintended larger model."""
     model_tags = [f for f in os.listdir(checkpoints_dir) if os.path.isdir(os.path.join(checkpoints_dir, f))]
     if not model_tags:
         raise FileNotFoundError(f"No checkpoints found in {checkpoints_dir}")
     # 1) normally all model tags are of the form d<number>, try that first:
-    candidates = []
+    candidates: list[tuple[int, str]] = []
     for model_tag in model_tags:
         match = re.match(r"d(\d+)", model_tag)
         if match:
@@ -150,7 +170,7 @@ def find_largest_model(checkpoints_dir):
     return model_tags[0]
 
 
-def find_last_step(checkpoint_dir):
+def find_last_step(checkpoint_dir: str | os.PathLike[str]) -> int:
     """[Codex] Use filenames to locate the most recent training update.
         This avoids opening potentially large checkpoint files just to read their metadata."""
     # Look into checkpoint_dir and find model_<step>.pt with the highest step
@@ -163,7 +183,13 @@ def find_last_step(checkpoint_dir):
 # -----------------------------------------------------------------------------
 # convenience functions that take into account nanochat's directory structure
 
-def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None):
+def load_model_from_dir(
+    checkpoints_dir: str | os.PathLike[str],
+    device: torch.device,
+    phase: Literal["train", "eval"],
+    model_tag: str | None = None,
+    step: int | None = None,
+) -> tuple[GPT, RustBPETokenizer, dict[str, Any]]:
     if model_tag is None:
         # guess the model tag by defaulting to the largest model
         model_tag = find_largest_model(checkpoints_dir)
@@ -178,7 +204,13 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     model, tokenizer, meta_data = build_model(checkpoint_dir, step, device, phase)
     return model, tokenizer, meta_data
 
-def load_model(source, *args, **kwargs):
+def load_model(
+    source: Literal["base", "sft", "rl"],
+    device: torch.device,
+    phase: Literal["train", "eval"],
+    model_tag: str | None = None,
+    step: int | None = None,
+) -> tuple[GPT, RustBPETokenizer, dict[str, Any]]:
     """[Codex] Training stages can have the same step number and tag. Select the source directory
         first so a base completion and a fine-tuned reply load the intended weights."""
     model_dir = {
@@ -188,9 +220,15 @@ def load_model(source, *args, **kwargs):
     }[source]
     base_dir = get_base_dir()
     checkpoints_dir = os.path.join(base_dir, model_dir)
-    return load_model_from_dir(checkpoints_dir, *args, **kwargs)
+    return load_model_from_dir(checkpoints_dir, device, phase, model_tag, step)
 
-def load_optimizer_state(source, device, rank, model_tag=None, step=None):
+def load_optimizer_state(
+    source: Literal["base", "sft", "rl"],
+    device: torch.device,
+    rank: int,
+    model_tag: str | None = None,
+    step: int | None = None,
+) -> dict[str, Any] | None:
     """[Codex] A warm start needs only this rank's shard. Reading it separately lets SFT keep its
         own learning rates while reusing the pretraining moments."""
     """Load just the optimizer shard for a given rank, without re-loading the model."""

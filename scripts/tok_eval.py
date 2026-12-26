@@ -2,6 +2,8 @@
 Evaluate compression ratio of the tokenizer.
 """
 
+from typing import TypedDict
+
 from nanochat.tokenizer import get_tokenizer, RustBPETokenizer
 from nanochat.dataset import parquets_iter_batched
 
@@ -154,7 +156,7 @@ train_text = "\n".join(train_docs)
 val_docs = next(parquets_iter_batched(split="val"))
 val_text = "\n".join(val_docs)
 
-all_text = [
+all_text: list[tuple[str, str]] = [
     ("news", news_text),
     ("korean", korean_text),
     ("code", code_text),
@@ -166,8 +168,14 @@ if val_text:
     all_text.append(("climbmix-val", val_text))
 
 # Try out current default compared to GPT-2 and GPT-4 tokenizers
-tokenizer_results = {}
-vocab_sizes = {}
+class Compression(TypedDict):
+    bytes: int
+    tokens: int
+    ratio: float
+
+
+tokenizer_results: dict[str, dict[str, Compression]] = {}
+vocab_sizes: dict[str, int] = {}
 
 """[Codex] Load each vocabulary once. A larger vocabulary can compress text into fewer positions,
     but also increases the size of the model's embedding and output matrices."""
@@ -187,7 +195,7 @@ for tokenizer_name in ["gpt2", "gpt4", "ours"]:
         """[Codex] Verify exact reconstruction before crediting a shorter representation.
             Count UTF-8 bytes to make the compression ratio meaningful for multibyte characters
             too."""
-        encoded = tokenizer.encode(text)
+        encoded: list[int] = tokenizer.encode(text)
         decoded = tokenizer.decode(encoded)
         assert decoded == text
 
@@ -210,7 +218,12 @@ print(f"GPT-2: {vocab_sizes['gpt2']}")
 print(f"GPT-4: {vocab_sizes['gpt4']}")
 print(f"Ours: {vocab_sizes['ours']}")
 
-def print_comparison(baseline_name, baseline_results, ours_results, all_text):
+def print_comparison(
+    baseline_name: str,
+    baseline_results: dict[str, Compression],
+    ours_results: dict[str, Compression],
+    all_text: list[tuple[str, str]],
+) -> None:
     """Print comparison table between baseline tokenizer and ours."""
     print(f"\nComparison with {baseline_name}:")
     print("=" * 95)

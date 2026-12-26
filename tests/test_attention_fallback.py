@@ -13,14 +13,18 @@ Note on test structure:
     2. TestSDPAOnly: Tests that only exercise the SDPA fallback path. These can run
        on any device (CUDA, CPU, MPS) with the appropriate dtype for that device.
 """
+from collections.abc import Callable
+from typing import Literal
+
 import torch
+from torch import Tensor
 import pytest
 import nanochat.flash_attention as fa_module
 from nanochat.flash_attention import flash_attn, HAS_FA3
 from nanochat.engine import KVCache
 
 
-def set_impl(impl):
+def set_impl(impl: Literal["fa3", "sdpa"] | None) -> None:
     """Set the implementation override ('fa3', 'sdpa', or None for auto) and re-resolve USE_FA3."""
     """[Codex] The wrapper reads a cached backend choice. Recompute that choice after changing the
         override so one process can exercise both implementations on identical data."""
@@ -28,7 +32,7 @@ def set_impl(impl):
     fa_module.USE_FA3 = fa_module._resolve_use_fa3()
 
 
-def run_both_impls(fn):
+def run_both_impls(fn: Callable[[], Tensor]) -> tuple[Tensor, Tensor]:
     """Run a function with both FA3 and SDPA, return both outputs."""
     """[Codex] Each call reuses the input tensors captured by fn.
         This doubles the forward work for a comparison, and lets us attribute differences to the
@@ -41,7 +45,13 @@ def run_both_impls(fn):
     return out_fa3, out_sdpa
 
 
-def assert_close(t1, t2, name, atol=1e-2, rtol=1e-2):
+def assert_close(
+    t1: Tensor,
+    t2: Tensor,
+    name: str,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+) -> tuple[float, float]:
     """Assert two tensors are close, with helpful error message."""
     """[Codex] A different reduction order can change the last few bits.
         Use combined absolute and relative tolerances. Reading diagnostics with item()
@@ -63,7 +73,7 @@ class TestFA3VsSDPA:
     DEVICE = "cuda"
     DTYPE = torch.bfloat16
 
-    def test_basic_causal(self):
+    def test_basic_causal(self) -> None:
         """Basic causal attention."""
         """[Codex] Give each backend the same [batch, time, heads, features] tensors. The window
             covers the whole sequence, so each query can read through its own position."""
@@ -72,14 +82,14 @@ class TestFA3VsSDPA:
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
 
         y_fa3, y_sdpa = run_both_impls(run)
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "basic_causal")
         print(f"basic_causal: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_full_context(self):
+    def test_full_context(self) -> None:
         """Full context (window_size=-1)."""
         """[Codex] The negative window bounds disable the local limit. Causality still hides future
             positions. This exercises a different way to request the same attention pattern."""
@@ -88,14 +98,14 @@ class TestFA3VsSDPA:
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1))
 
         y_fa3, y_sdpa = run_both_impls(run)
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "full_context")
         print(f"full_context: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_sliding_window(self):
+    def test_sliding_window(self) -> None:
         """Sliding window attention."""
         """[Codex] Make the sequence longer than the window so late queries actually lose access to
             early keys. A dense fallback can still spend memory constructing a full mask."""
@@ -105,14 +115,14 @@ class TestFA3VsSDPA:
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(window, 0))
 
         y_fa3, y_sdpa = run_both_impls(run)
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "sliding_window")
         print(f"sliding_window: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_gqa(self):
+    def test_gqa(self) -> None:
         """Group Query Attention (fewer KV heads than Q heads)."""
         """[Codex] Four query heads share each key/value head. With the same head width, the input K
             and V tensors take one quarter of the space needed for eight independent pairs."""
@@ -124,14 +134,14 @@ class TestFA3VsSDPA:
         k = torch.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T, n_kv_heads, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(T, 0))
 
         y_fa3, y_sdpa = run_both_impls(run)
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "gqa")
         print(f"gqa: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_larger_model(self):
+    def test_larger_model(self) -> None:
         """Larger dimensions closer to real model."""
         """[Codex] More heads and longer sequences exercise different kernel shapes.
             Doubling T quadruples the number of query/key pairs per head for full attention."""
@@ -140,14 +150,14 @@ class TestFA3VsSDPA:
         k = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             return flash_attn.flash_attn_func(q, k, v, causal=True, window_size=(-1, -1))
 
         y_fa3, y_sdpa = run_both_impls(run)
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "larger_model")
         print(f"larger_model: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_kvcache_prefill(self):
+    def test_kvcache_prefill(self) -> None:
         """Test prefill (inserting multiple tokens into empty cache)."""
         B, T_max, H, D = 2, 64, 4, 32
         T_prefill = 16
@@ -156,7 +166,7 @@ class TestFA3VsSDPA:
         k = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v = torch.randn(B, T_prefill, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             """[Codex] Cache writes happen in place. Start each implementation with its own empty
                 buffers so the second run cannot reuse the first run's prompt."""
             k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
@@ -172,7 +182,7 @@ class TestFA3VsSDPA:
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "prefill")
         print(f"prefill: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_kvcache_single_token(self):
+    def test_kvcache_single_token(self) -> None:
         """Test single token generation (cache already has content)."""
         B, T_max, H, D = 2, 64, 4, 32
         T_prefill = 16
@@ -185,7 +195,7 @@ class TestFA3VsSDPA:
         k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             k_cache[:, :T_prefill, :, :] = k_init
@@ -201,7 +211,7 @@ class TestFA3VsSDPA:
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "single_token")
         print(f"single_token: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_kvcache_single_token_sliding_window(self):
+    def test_kvcache_single_token_sliding_window(self) -> None:
         """Test single token decode with sliding window smaller than cache size.
 
         This catches the bug where SDPA ignores window_size during Tq=1 decode.
@@ -221,7 +231,7 @@ class TestFA3VsSDPA:
         k_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v_single = torch.randn(B, 1, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> Tensor:
             k_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             v_cache = torch.zeros(B, T_max, H, D, device=self.DEVICE, dtype=self.DTYPE)
             k_cache[:, :T_prefill, :, :] = k_init
@@ -237,7 +247,7 @@ class TestFA3VsSDPA:
         max_diff, mean_diff = assert_close(y_fa3, y_sdpa, "single_token_sliding_window")
         print(f"single_token_sliding_window: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}")
 
-    def test_backward_gradients_match(self):
+    def test_backward_gradients_match(self) -> None:
         """Verify gradients are similar between FA3 and SDPA."""
         B, T, H, D = 2, 32, 4, 16
 
@@ -245,7 +255,7 @@ class TestFA3VsSDPA:
         k_data = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
         v_data = torch.randn(B, T, H, D, device=self.DEVICE, dtype=self.DTYPE)
 
-        def run():
+        def run() -> tuple[Tensor, Tensor, Tensor, Tensor]:
             """[Codex] Clone the leaves for each run. PyTorch adds gradients into .grad, so sharing
                 leaves would make the second result include the first backward pass."""
             q = q_data.clone().requires_grad_(True)
@@ -257,6 +267,7 @@ class TestFA3VsSDPA:
                 three input gradients."""
             loss = y.sum()
             loss.backward()
+            assert q.grad is not None and k.grad is not None and v.grad is not None
             return y.detach(), q.grad.detach(), k.grad.detach(), v.grad.detach()
 
         set_impl('fa3')
@@ -289,7 +300,7 @@ class TestSDPAOnly:
     DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
     DTYPE = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
-    def test_basic_forward(self):
+    def test_basic_forward(self) -> None:
         """Test SDPA forward pass produces valid output."""
         set_impl('sdpa')
         B, T, H, D = 2, 64, 4, 32
@@ -305,7 +316,7 @@ class TestSDPAOnly:
         assert not torch.isnan(y).any(), "Output contains NaN"
         set_impl(None)
 
-    def test_backward(self):
+    def test_backward(self) -> None:
         """Test gradients flow through SDPA."""
         set_impl('sdpa')
         B, T, H, D = 2, 32, 4, 16
@@ -326,7 +337,7 @@ class TestSDPAOnly:
         assert not torch.isnan(q.grad).any(), "NaN in q gradient"
         set_impl(None)
 
-    def test_kvcache(self):
+    def test_kvcache(self) -> None:
         """Test SDPA with KV cache."""
         set_impl('sdpa')
         B, T_max, H, D = 2, 64, 4, 32
@@ -384,19 +395,19 @@ class TestOverrideMechanism:
     """[Codex] These tests exercise backend selection alone.
         No attention tensors or kernel launches are needed to check the flags."""
     @pytest.mark.skipif(not HAS_FA3, reason="FA3 required")
-    def test_override_fa3(self):
+    def test_override_fa3(self) -> None:
         """Test that override='fa3' uses FA3."""
         set_impl('fa3')
         assert fa_module.USE_FA3 == True
         set_impl(None)
 
-    def test_override_sdpa(self):
+    def test_override_sdpa(self) -> None:
         """Test that override='sdpa' uses SDPA."""
         set_impl('sdpa')
         assert fa_module.USE_FA3 == False
         set_impl(None)
 
-    def test_override_auto(self):
+    def test_override_auto(self) -> None:
         """Test that override=None uses auto-detection."""
         set_impl(None)
         assert fa_module.USE_FA3 == HAS_FA3

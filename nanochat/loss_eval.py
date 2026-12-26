@@ -1,14 +1,28 @@
 """
 A number of functions that help with evaluating a base model.
 """
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
+
 import math
 import torch
 import torch.distributed as dist
+from torch import Tensor
+
+if TYPE_CHECKING:
+    from nanochat.gpt import GPT
 
 """[Codex] Validation needs forward scores only. Disabling gradient recording avoids saving
     intermediate activations for a backward pass that will never happen."""
 @torch.no_grad()
-def evaluate_bpb(model, batches, steps, token_bytes):
+def evaluate_bpb(
+    model: GPT,
+    batches: Iterable[tuple[Tensor, Tensor]],
+    steps: int,
+    token_bytes: Tensor,
+) -> float:
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -33,7 +47,7 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
-        loss2d = model(x, y, loss_reduction='none')  # [Codex] Keep a loss per target to exclude special tokens before averaging.
+        loss2d: Tensor = model(x, y, loss_reduction='none')  # [Codex] Keep a loss per target to exclude special tokens before averaging.
         loss2d = loss2d.view(-1) # flatten
         y = y.view(-1) # flatten
         """[Codex] The conditional can wait for a device result.

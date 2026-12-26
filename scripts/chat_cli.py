@@ -8,6 +8,8 @@ import argparse
 import torch
 from nanochat.common import compute_init, autodetect_device_type
 from nanochat.engine import Engine
+from nanochat.gpt import GPT
+from nanochat.tokenizer import RustBPETokenizer
 from nanochat.checkpoint_manager import load_model
 
 """[Codex] Choose a checkpoint stage and a decoding rule independently.
@@ -28,7 +30,11 @@ args = parser.parse_args()
 """[Codex] Place the weights once and reuse them across turns.
     Keeping them resident avoids loading the checkpoint for every user message."""
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
+device: torch.device
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+
+model: GPT
+tokenizer: RustBPETokenizer
 model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
 
 # Special tokens for the chat state machine
@@ -39,7 +45,7 @@ user_start, user_end = tokenizer.encode_special("<|user_start|>"), tokenizer.enc
 assistant_start, assistant_end = tokenizer.encode_special("<|assistant_start|>"), tokenizer.encode_special("<|assistant_end|>")
 
 # Create Engine for efficient generation
-engine = Engine(model, tokenizer)
+engine: Engine = Engine(model, tokenizer)
 
 print("\nNanoChat Interactive Mode")
 print("-" * 50)
@@ -49,7 +55,7 @@ print("-" * 50)
 
 """[Codex] Keep the dialogue as token IDs across turns. This avoids re-encoding previous text. Each
     new call to the engine still prefills the entire accumulated prompt."""
-conversation_tokens = [bos]
+conversation_tokens: list[int] = [bos]
 
 while True:
 
@@ -99,12 +105,12 @@ while True:
     """[Codex] Stream one column at a time to display the first token promptly.
         Frequent decoding and terminal flushes add overhead, and one token may represent only
         part of a Unicode character."""
-    response_tokens = []
+    response_tokens: list[int] = []
     print("\nAssistant: ", end="", flush=True)
     for token_column, token_masks in engine.generate(conversation_tokens, **generate_kwargs):
         token = token_column[0] # pop the batch dimension (num_samples=1)
         response_tokens.append(token)
-        token_text = tokenizer.decode([token])
+        token_text: str = tokenizer.decode([token])
         print(token_text, end="", flush=True)
     print()
     """[Codex] If the length limit ended the answer, insert the missing boundary before appending

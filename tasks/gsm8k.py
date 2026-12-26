@@ -15,13 +15,16 @@ Notice that GSM8K uses tool calls inside << >> tags.
 """
 
 import re
+from typing import Any, Literal
+
+from nanochat.conversation import Conversation, Message, MessagePart
 from tasks.common import Task, load_hub_dataset
 
 
 """[Codex] Compile the pattern once for repeated grading. The marker distinguishes the reported
     answer from intermediate numbers in the worked solution."""
 GSM_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
-def extract_answer(completion):
+def extract_answer(completion: str) -> str | None:
     """
     Extract the numerical answer after #### marker.
     Follows official code for normalization:
@@ -35,9 +38,9 @@ def extract_answer(completion):
     return None
 
 
-class GSM8K(Task):
+class GSM8K(Task[Conversation]):
 
-    def __init__(self, subset, split, **kwargs):
+    def __init__(self, subset: str, split: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         assert subset in ["main", "socratic"], "GSM8K subset must be main|socratic"
         assert split in ["train", "test"], "GSM8K split must be train|test"
@@ -47,23 +50,23 @@ class GSM8K(Task):
         self.ds = load_hub_dataset("openai/gsm8k", subset, split=split).shuffle(seed=42)
 
     @property
-    def eval_type(self):
+    def eval_type(self) -> Literal["generative"]:
         return 'generative'
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return len(self.ds)
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> Conversation:
         """ Get a single problem from the dataset. """
         row = self.ds[index]
-        question = row['question'] # string of the question prompt
-        answer = row['answer'] # string of the full solution and the answer after #### marker
+        question: str = row['question'] # string of the question prompt
+        answer: str = row['answer'] # string of the full solution and the answer after #### marker
         # Create and return the Conversation object
         # This is tricky because GSM8K uses tool calls, which we need to parse here.
         """[Codex] Capturing parentheses keep the calculator spans in the split result.
             Preserve their order among the prose so later tokenization can mark who supplied each
             token."""
-        assistant_message_parts = []
+        assistant_message_parts: list[MessagePart] = []
         parts = re.split(r'(<<[^>]+>>)', answer)
         for part in parts:
             if part.startswith('<<') and part.endswith('>>'):
@@ -85,16 +88,16 @@ class GSM8K(Task):
                 # Regular text in between tool calls
                 assistant_message_parts.append({"type": "text", "text": part})
         # Now put it all together
-        messages = [
+        messages: list[Message] = [
             {"role": "user", "content": question}, # note: simple string
             {"role": "assistant", "content": assistant_message_parts}, # note: list of parts (as dicts)
         ]
-        conversation = {
+        conversation: Conversation = {
             "messages": messages,
         }
         return conversation
 
-    def evaluate(self, conversation, assistant_response):
+    def evaluate(self, conversation: Conversation, assistant_response: str) -> int:
         """
         Given (conversation, completion), return evaluation outcome (0 = wrong, 1 = correct)
         Note that:
@@ -120,7 +123,7 @@ class GSM8K(Task):
         is_correct = int(pred_num == ref_num)
         return is_correct
 
-    def reward(self, conversation, assistant_response):
+    def reward(self, conversation: Conversation, assistant_response: str) -> float:
         """
         Used during RL. To keep things simple, just re-use the evaluation above.
         Later this could be made more complex (e.g. format matching etc.)

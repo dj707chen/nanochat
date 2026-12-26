@@ -19,9 +19,12 @@ Four experiments:
 
 import argparse
 import math
+from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import TypedDict
 
 import torch
+from torch import Tensor
 import torch.nn.functional as F
 
 from nanochat.common import COMPUTE_DTYPE
@@ -38,7 +41,7 @@ parser.add_argument("--device", type=str, default="cpu", choices=["cpu", "mps"],
 parser.add_argument("--plot", type=str, default=None, help="save heatmaps of every head in --layer to this PNG (needs matplotlib)")
 
 
-def banner(title):
+def banner(title: str) -> None:
     print("\n" + "=" * 80)
     print(title)
     print("=" * 80)
@@ -46,7 +49,7 @@ def banner(title):
 # -----------------------------------------------------------------------------
 # 1) Q, K, V with numbers small enough to check by hand
 
-def toy_qkv():
+def toy_qkv() -> None:
     banner("1) Q, K, V as a soft dictionary lookup (hand-made 2-D vectors)")
     tokens = ["cat", "sat", "it"]
     # the two axes of this toy key/query space: [noun-ness, verb-ness]
@@ -56,8 +59,8 @@ def toy_qkv():
     values = torch.eye(3)  # one-hot "payloads", so the output shows the mixing weights directly
     query = torch.tensor([2.0, 0.0])  # "it" asks: which token is a noun?
     d = query.numel()
-    scores = keys @ query / math.sqrt(d)
-    weights = F.softmax(scores, dim=0)
+    scores: Tensor = keys @ query / math.sqrt(d)
+    weights: Tensor = F.softmax(scores, dim=0)
     output = weights @ values
     print(f"query of 'it' = {query.tolist()}, d = {d}, so every score is divided by sqrt(d) = {math.sqrt(d):.3f}")
     print(f"{'token':>6} {'key':>12} {'q.k/sqrt(d)':>12} {'softmax':>8}")
@@ -71,14 +74,28 @@ def toy_qkv():
 # -----------------------------------------------------------------------------
 # 2) The real q, k, v inside nanochat
 
+class AttentionCall(TypedDict):
+    q: Tensor
+    k: Tensor
+    v: Tensor
+    y: Tensor
+    window: int
+
+
 @contextmanager
-def record_attention_calls():
+def record_attention_calls() -> Iterator[list[AttentionCall]]:
     """Wrap flash_attn.flash_attn_func, which CausalSelfAttention.forward calls once per layer, to record its inputs and output."""
-    calls = []
+    calls: list[AttentionCall] = []
     original = flash_attn.flash_attn_func
-    def recorder(q, k, v, causal=False, window_size=(-1, -1)):
+    def recorder(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        causal: bool = False,
+        window_size: tuple[int, int] = (-1, -1),
+    ) -> Tensor:
         y = original(q, k, v, causal=causal, window_size=window_size)
-        calls.append(dict(q=q, k=k, v=v, y=y, window=window_size[0]))
+        calls.append(AttentionCall(q=q, k=k, v=v, y=y, window=window_size[0]))
         return y
     flash_attn.flash_attn_func = recorder
     try:
@@ -87,7 +104,7 @@ def record_attention_calls():
         flash_attn.flash_attn_func = original
 
 
-def attention_by_hand(q, k, v, window):
+def attention_by_hand(q: Tensor, k: Tensor, v: Tensor, window: int) -> tuple[Tensor, Tensor]:
     """The textbook formula softmax(q k^T / sqrt(d) + mask) v, on nanochat's (B, T, H, D) layout."""
     q, k, v = q.float(), k.float(), v.float()
     B, T, H, D = q.shape
@@ -105,7 +122,7 @@ def attention_by_hand(q, k, v, window):
     return y, weights
 
 
-def print_attention_matrix(weights, labels, max_tokens=16):
+def print_attention_matrix(weights: Tensor, labels: list[str], max_tokens: int = 16) -> None:
     """weights: (T, T) for one head. Row = the query token, columns = the key tokens it can see."""
     T = min(len(labels), max_tokens)
     print(" " * 18 + "".join(f"{j:>6}" for j in range(T)))
@@ -116,7 +133,7 @@ def print_attention_matrix(weights, labels, max_tokens=16):
         print(f"    ... (showing the first {max_tokens} of {len(labels)} tokens)")
 
 
-def summarize_heads(weights):
+def summarize_heads(weights: Tensor) -> None:
     """weights: (H, T, T). Average attention each head pays to the first token, the previous token, and itself."""
     H, T, _ = weights.shape
     if T < 3:
@@ -131,7 +148,7 @@ def summarize_heads(weights):
     print("   'first token' share is an attention sink: <|bos|> acts as a do-nothing default)")
 
 
-def plot_heads(weights, labels, layer, path):
+def plot_heads(weights: Tensor, labels: list[str], layer: int, path: str) -> None:
     """Save one heatmap per head of the chosen layer."""
     import matplotlib
     matplotlib.use("Agg")
@@ -155,7 +172,14 @@ def plot_heads(weights, labels, layer, path):
     print(f"saved attention heatmaps to {path}")
 
 
-def inspect_real_attention(model, ids, labels, layer, head, plot_path):
+def inspect_real_attention(
+    model: GPT,
+    ids: Tensor,
+    labels: list[str],
+    layer: int,
+    head: int,
+    plot_path: str | None,
+) -> None:
     cfg = model.config
     head_dim = cfg.n_embd // cfg.n_head
     banner(f"2) Inside nanochat: layer {layer} of {cfg.n_layer}")
@@ -182,14 +206,14 @@ def inspect_real_attention(model, ids, labels, layer, head, plot_path):
 # -----------------------------------------------------------------------------
 # 3) RoPE makes the score depend on relative position
 
-def rope_demo(model):
+def rope_demo(model: GPT) -> None:
     banner("3) RoPE: the q.k score depends only on the distance between tokens")
     head_dim = model.config.n_embd // model.config.n_head
     gen = torch.Generator().manual_seed(0)
     q = torch.randn(head_dim, generator=gen)
     k = torch.randn(head_dim, generator=gen)
     cos, sin = model.cos.float().cpu(), model.sin.float().cpu()  # (1, max_positions, 1, head_dim/2)
-    def at(x, pos):
+    def at(x: Tensor, pos: int) -> Tensor:
         """Rotate vector x as if its token sat at position `pos`."""
         return apply_rotary_emb(x.view(1, 1, 1, -1), cos[:, pos:pos + 1], sin[:, pos:pos + 1]).view(-1)
     print(f"no rotation: q.k = {(q @ k).item():+.4f} wherever the two tokens are")
@@ -200,7 +224,7 @@ def rope_demo(model):
 # -----------------------------------------------------------------------------
 # 4) Causality and the KV cache
 
-def causality_and_kv_cache(model, ids):
+def causality_and_kv_cache(model: GPT, ids: Tensor) -> None:
     banner("4) Causality and the KV cache")
     cfg = model.config
     T = ids.size(1)
@@ -215,7 +239,7 @@ def causality_and_kv_cache(model, ids):
 
     kv_cache = KVCache(batch_size=1, num_heads=cfg.n_kv_head, seq_len=T, head_dim=cfg.n_embd // cfg.n_head,
                        num_layers=cfg.n_layer, device=ids.device, dtype=COMPUTE_DTYPE)
-    steps = [model(ids[:, t:t + 1], kv_cache=kv_cache)[:, -1] for t in range(T)]
+    steps: list[Tensor] = [model(ids[:, t:t + 1], kv_cache=kv_cache)[:, -1] for t in range(T)]
     incremental = torch.stack(steps, dim=1)
     diff = (incremental - full).abs().max().item()
     print(f"feed the tokens one at a time with a KV cache -> max difference from the full pass: {diff:.1e}")
@@ -224,7 +248,7 @@ def causality_and_kv_cache(model, ids):
 
 # -----------------------------------------------------------------------------
 
-def build_model(args, device):
+def build_model(args: argparse.Namespace, device: torch.device) -> tuple[GPT, Tensor, list[str]]:
     if args.source is None:
         config = GPTConfig(sequence_len=64, vocab_size=1024, n_layer=4, n_head=4, n_kv_head=4, n_embd=128, window_pattern="L")
         model = GPT(config)
@@ -246,7 +270,7 @@ def build_model(args, device):
     return model, torch.tensor([ids], device=device), labels
 
 
-def main():
+def main() -> None:
     args = parser.parse_args()
     torch.manual_seed(0)
     device = torch.device(args.device)

@@ -27,6 +27,8 @@ dependency - pip install it ad hoc if you actually want to run this.)
 """
 import os
 import time
+from collections.abc import Iterable
+from typing import Any, TypedDict, cast
 
 from datasets import load_dataset
 import pyarrow.parquet as pq
@@ -34,6 +36,13 @@ import pyarrow as pa
 
 """[Codex] This reference job reads the source corpus and can upload the resulting directory.
     Normal training downloads the already prepared shards through nanochat.dataset."""
+class DatasetOptions(TypedDict, total=False):
+    path: str
+    split: str
+    name: str
+
+
+dataset_kwargs: DatasetOptions
 dataset_tag = "climbmix"
 upload_to_hf = True
 
@@ -70,7 +79,7 @@ ds = load_dataset(**dataset_kwargs)
 """[Codex] Shuffle before sharding so a small download still samples different parts of the corpus.
     A fixed seed makes the ordering reproducible for the same source dataset."""
 ds = ds.shuffle(seed=42)
-ndocs = len(ds) # total number of documents to process
+ndocs: int = len(ds) # total number of documents to process
 print(f"Total number of documents: {ndocs}")
 
 # Repackage into parquet files
@@ -81,15 +90,15 @@ os.makedirs(output_dir, exist_ok=True)
     character budget is a threshold and the compressed file size varies with the text."""
 chars_per_shard = 250_000_000
 row_group_size = 1024 # HF uses 1000 but we use multiple of 2, nicer for distributed data loader later
-shard_docs = []
+shard_docs: list[str] = []
 shard_index = 0
 shard_characters = 0
 total_docs_processed = 0
 total_time_spent = 0
 t0 = time.time()
-for doc in ds:
+for doc in cast(Iterable[dict[str, Any]], ds):
     data = doc[data_column_name]
-    text = tokenizer.decode(data) if tokenizer is not None else data
+    text: str = tokenizer.decode(data) if tokenizer is not None else data
     shard_docs.append(text)
     shard_characters += len(text)
     collected_enough_chars = shard_characters >= chars_per_shard
@@ -98,7 +107,7 @@ for doc in ds:
         final undersized group of documents stays unwritten."""
     if collected_enough_chars and docs_multiple_of_row_group_size: # leads to ~100MB of text (compressed)
         shard_path = os.path.join(output_dir, f"shard_{shard_index:05d}.parquet")
-        shard_table = pa.Table.from_pydict({"text": shard_docs})
+        shard_table: pa.Table = pa.Table.from_pydict({"text": shard_docs})
         """[Codex] Compress whole documents with Zstandard to reduce disk and network traffic.
             Skip dictionaries and statistics because long unique text is scanned sequentially
             during pretraining."""

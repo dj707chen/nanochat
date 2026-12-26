@@ -7,12 +7,14 @@ import torch
 
 from nanochat.checkpoint_manager import load_model, save_checkpoint
 from nanochat.common import get_base_dir
+from nanochat.conversation import Conversation
+from nanochat.tokenizer import RustBPETokenizer
 
 
-def make_example(tok, color):
+def make_example(tok: RustBPETokenizer, color: str) -> tuple[torch.Tensor, torch.Tensor]:
     """[Codex] Change only the color between conversations.
         The model must use a clue from the user message to choose between the two replies."""
-    conversation = {"messages": [
+    conversation: Conversation = {"messages": [
         {"role": "user", "content": f"What color is the {color} dot?"},
         {"role": "assistant", "content": color},
     ]}
@@ -21,8 +23,8 @@ def make_example(tok, color):
     ids, mask = tok.render_conversation(conversation)
     """[Codex] Position t predicts token t+1. The outer brackets add a batch dimension of one, so
         examples of different lengths can run separately without padding."""
-    x = torch.tensor([ids[:-1]])
-    y = torch.tensor([ids[1:]])
+    x: torch.Tensor = torch.tensor([ids[:-1]])
+    y: torch.Tensor = torch.tensor([ids[1:]])
     """[Codex] Shift the flags with the targets. Cross-entropy ignores -1, so the user text supplies
         context but the loss scores only the answer and its end marker. Masking does not skip
         the forward computation for prompt tokens."""
@@ -31,7 +33,7 @@ def make_example(tok, color):
     return x, y
 
 
-def main():
+def main() -> None:
     """[Codex] These short sequences leave little work to divide among CPU threads.
         Reuse the learned base weights and vocabulary instead of starting with random embeddings."""
     torch.set_num_threads(1)
@@ -53,7 +55,7 @@ def main():
         """[Codex] Give each conversation equal weight even if one answer has more tokens.
             The two forward graphs stay live until backward. A larger run would pack examples or
             accumulate gradients in separate passes to control memory."""
-        loss = torch.stack([model(x, y) for x, y in examples]).mean()
+        loss: torch.Tensor = torch.stack([model(x, y) for x, y in examples]).mean()
         """[Codex] Differentiate the joint loss once, then update the shared parameters.
             The loss printed below still measures the predictions from before this update."""
         loss.backward()

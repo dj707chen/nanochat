@@ -5,14 +5,17 @@ It is a coding benchmark.
 """
 
 import re
+from typing import Any, Literal
+
+from nanochat.conversation import CodeConversation, Message
 from nanochat.execution import execute_code
 from tasks.common import Task, load_hub_dataset
 
-def extract_imports(prompt):
+def extract_imports(prompt: str) -> str:
     """Extract import statements from the beginning of a code block."""
     """[Codex] Recover leading dependency lines that a generated solution might omit. This scans
         only the prompt prefix and does not attempt to parse all legal Python import syntax."""
-    imports = []
+    imports: list[str] = []
     for line in prompt.split('\n'):
         stripped = line.strip()
         if stripped.startswith('import ') or stripped.startswith('from '):
@@ -22,7 +25,7 @@ def extract_imports(prompt):
             break
     return '\n'.join(imports)
 
-def extract_program(completion):
+def extract_program(completion: str) -> str:
     """
     Extract Python code from LLM completion.
 
@@ -47,46 +50,48 @@ def extract_program(completion):
     # No code blocks found, return the whole completion
     return completion.strip()
 
-class HumanEval(Task):
+class HumanEval(Task[CodeConversation]):
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # note: this dataset has no named subsets, its parquet config on the hub is "openai_humaneval"
         self.ds = load_hub_dataset("openai/openai_humaneval", subset="openai_humaneval", split="test").shuffle(seed=42)
 
     @property
-    def eval_type(self):
+    def eval_type(self) -> Literal["generative"]:
         return 'generative'
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return len(self.ds)
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> CodeConversation:
         """ Get a single problem from the dataset. """
         """[Codex] Keep the specification, reference implementation and grading code separate.
             The generator needs the user turn, while the tests and expected function name stay
             with the evaluator."""
         row = self.ds[index]
-        prompt = row['prompt'] # prompts in HumanEval are the beginning of the program
-        solution = row['canonical_solution'] # the correct continuation of the program
-        entry_point = row['entry_point'] # the function to check
-        test = row['test'] # the test cases
+        prompt: str = row['prompt'] # prompts in HumanEval are the beginning of the program
+        solution: str = row['canonical_solution'] # the correct continuation of the program
+        entry_point: str = row['entry_point'] # the function to check
+        test: str = row['test'] # the test cases
         complete_solution = f"{prompt}\n{solution}"
-        messages = [
+        messages: list[Message] = [
             {"role": "user", "content": prompt},
             {"role": "assistant", "content": complete_solution},
         ]
-        conversation = {
+        conversation: CodeConversation = {
             "messages": messages,
             "entry_point": entry_point, # needed during evaluation
             "test": test, # needed during evaluation
         }
         return conversation
 
-    def evaluate(self, conversation, completion):
+    def evaluate(self, conversation: CodeConversation, completion: str) -> bool:
         """ Given (conversation, completion), return boolean success of the completion. """
         # the prompt will contain the imports and the function signature
-        imports = extract_imports(conversation['messages'][0]['content'])
+        prompt = conversation['messages'][0]['content']
+        assert isinstance(prompt, str)
+        imports = extract_imports(prompt)
         # the completion will usually contain the whole function
         # but not always with the needed imports, so we manually append them
         completion_code = extract_program(completion)

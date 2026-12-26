@@ -2,9 +2,18 @@
 BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken.
 """
 
-import os
+from __future__ import annotations
+
 import copy
+import os
+from collections.abc import Iterable, Sequence
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any, overload
+
+from nanochat.conversation import Conversation
+
+if TYPE_CHECKING:
+    import torch
 
 SPECIAL_TOKENS = [
     # every document begins with the Beginning of Sequence (BOS) token that delimits documents
@@ -34,16 +43,16 @@ import tiktoken # [me] rustbpe trains custom BPE vocabularies, while tiktoken ru
 class RustBPETokenizer:
     """Light wrapper around tiktoken (for efficient inference) but train with rustbpe"""
 
-    def __init__(self, enc, bos_token):
-        self.enc = enc
-        self.bos_token_id = self.encode_special(bos_token)
+    def __init__(self, enc: tiktoken.Encoding, bos_token: str) -> None:
+        self.enc: tiktoken.Encoding = enc
+        self.bos_token_id: int = self.encode_special(bos_token)
 
     @classmethod
-    def train_from_iterator(cls, text_iterator, vocab_size):
+    def train_from_iterator(cls, text_iterator: Iterable[str], vocab_size: int) -> RustBPETokenizer:
         """[Codex] BPE starts with the 256 byte values and learns merges for frequent neighbors.
             Reserve room for control tokens when budgeting merges. A larger vocabulary costs more
             rows in both the embedding table and the output projection."""
-        tokenizer = rustbpe.Tokenizer()
+        tokenizer: rustbpe.Tokenizer = rustbpe.Tokenizer()
         # [Codex] This method assigns control IDs after the learned byte sequences below.
         vocab_size_no_special = vocab_size - len(SPECIAL_TOKENS)
         assert vocab_size_no_special >= 256, f"vocab_size_no_special must be at least 256, got {vocab_size_no_special}"
@@ -53,9 +62,9 @@ class RustBPETokenizer:
             on each run."""
         pattern = tokenizer.get_pattern()
         mergeable_ranks_list = tokenizer.get_mergeable_ranks()
-        mergeable_ranks = {bytes(k): v for k, v in mergeable_ranks_list}
+        mergeable_ranks: dict[bytes, int] = {bytes(k): v for k, v in mergeable_ranks_list}
         tokens_offset = len(mergeable_ranks)
-        special_tokens = {name: tokens_offset + i for i, name in enumerate(SPECIAL_TOKENS)}
+        special_tokens: dict[str, int] = {name: tokens_offset + i for i, name in enumerate(SPECIAL_TOKENS)}
         enc = tiktoken.Encoding(
             name="rustbpe",
             pat_str=pattern,
@@ -65,17 +74,17 @@ class RustBPETokenizer:
         return cls(enc, "<|bos|>")
 
     @classmethod
-    def from_directory(cls, tokenizer_dir):
+    def from_directory(cls, tokenizer_dir: str | os.PathLike[str]) -> RustBPETokenizer:
         """[Codex] The checkpoint stores weights indexed by token ID.
             Loading the original merge table preserves the meanings of those rows even when
             another tokenizer has the same vocabulary size."""
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
         with open(pickle_path, "rb") as f:
-            enc = pickle.load(f)
+            enc: tiktoken.Encoding = pickle.load(f)
         return cls(enc, "<|bos|>")
 
     @classmethod
-    def from_pretrained(cls, tiktoken_name):
+    def from_pretrained(cls, tiktoken_name: str) -> RustBPETokenizer:
         # https://github.com/openai/tiktoken/blob/eedc8563/tiktoken_ext/openai_public.py
         enc = tiktoken.get_encoding(tiktoken_name)
         # tiktoken calls the special document delimiter token "<|endoftext|>"
@@ -84,48 +93,62 @@ class RustBPETokenizer:
         # so in nanoChat we always use "<|bos|>" short for "beginning of sequence", but historically it is often called "<|endoftext|>".
         return cls(enc, "<|endoftext|>")
 
-    def get_vocab_size(self):
+    def get_vocab_size(self) -> int:
         return self.enc.n_vocab
 
-    def get_special_tokens(self):
+    def get_special_tokens(self) -> set[str]:
         return self.enc.special_tokens_set
 
-    def id_to_token(self, id):
+    def id_to_token(self, id: int) -> str:
         return self.enc.decode([id])
 
     """[Codex] Conversation rendering repeatedly asks for the same few control IDs.
         Cache those lookups without retaining arbitrary user messages."""
     @lru_cache(maxsize=32)
-    def encode_special(self, text):
+    def encode_special(self, text: str) -> int:
         return self.enc.encode_single_token(text)
 
-    def get_bos_token_id(self):
+    def get_bos_token_id(self) -> int:
         return self.bos_token_id
 
-    def encode(self, text, prepend=None, append=None, num_threads=8):
+    @overload
+    def encode(
+        self, text: str, prepend: int | str | None = None, append: int | str | None = None, num_threads: int = 8
+    ) -> list[int]: ...
+
+    @overload
+    def encode(
+        self, text: list[str], prepend: int | str | None = None, append: int | str | None = None, num_threads: int = 8
+    ) -> list[list[int]]: ...
+
+    def encode(
+        self,
+        text: str | list[str],
+        prepend: int | str | None = None,
+        append: int | str | None = None,
+        num_threads: int = 8,
+    ) -> list[int] | list[list[int]]:
         """[Codex] Resolve optional boundary tokens once per call.
             Encoding the body as ordinary text keeps literal marker-like text separate from
             control IDs inserted by the caller."""
 
-        if prepend is not None:
-            prepend_id = prepend if isinstance(prepend, int) else self.encode_special(prepend)
-        if append is not None:
-            append_id = append if isinstance(append, int) else self.encode_special(append)
+        prepend_id = self.encode_special(prepend) if isinstance(prepend, str) else prepend
+        append_id = self.encode_special(append) if isinstance(append, str) else append
 
         if isinstance(text, str):
             ids = self.enc.encode_ordinary(text)
-            if prepend is not None:
+            if prepend_id is not None:
                 ids.insert(0, prepend_id)  # [Codex] Front insertion shifts the existing IDs.
-            if append is not None:
+            if append_id is not None:
                 ids.append(append_id)
         elif isinstance(text, list):
             """[Codex] Batch tokenization can spread CPU work across threads.
                 For one short string the single-string path avoids the coordination cost."""
             ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
-            if prepend is not None:
+            if prepend_id is not None:
                 for ids_row in ids:
                     ids_row.insert(0, prepend_id) # TODO: same
-            if append is not None:
+            if append_id is not None:
                 for ids_row in ids:
                     ids_row.append(append_id)
         else:
@@ -133,16 +156,20 @@ class RustBPETokenizer:
 
         return ids
 
-    def __call__(self, *args, **kwargs):
-        return self.encode(*args, **kwargs)
+    if TYPE_CHECKING:
+        # tokenizer(text) has the same single-string and batch signatures as encode(text).
+        __call__ = encode
+    else:
+        def __call__(self, *args: Any, **kwargs: Any) -> list[int] | list[list[int]]:
+            return self.encode(*args, **kwargs)
 
-    def decode(self, ids):
+    def decode(self, ids: Sequence[int]) -> str:
         return self.enc.decode(ids)
 
-    def decode_single_token_bytes(self, token_id):
+    def decode_single_token_bytes(self, token_id: int) -> bytes:
         return self.enc.decode_single_token_bytes(token_id)
 
-    def save(self, tokenizer_dir):
+    def save(self, tokenizer_dir: str | os.PathLike[str]) -> None:
         # save the encoding object to disk
         os.makedirs(tokenizer_dir, exist_ok=True)
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
@@ -150,7 +177,11 @@ class RustBPETokenizer:
             pickle.dump(self.enc, f)
         print(f"Saved tokenizer encoding to {pickle_path}")
 
-    def render_conversation(self, conversation, max_tokens=2048):
+    def render_conversation(
+        self,
+        conversation: Conversation,
+        max_tokens: int = 2048,
+    ) -> tuple[list[int], list[int]]:
         """
         Tokenize a single Chat conversation (which we call a "doc" or "document" here).
         Returns:
@@ -159,8 +190,10 @@ class RustBPETokenizer:
         """
         """[Codex] Extend the IDs and loss flags together to keep them aligned even when one word
             splits into many pieces. The SFT loader later shifts both arrays by one position."""
-        ids, mask = [], []
-        def add_tokens(token_ids, mask_val):
+        ids: list[int] = []
+        mask: list[int] = []
+
+        def add_tokens(token_ids: int | list[int], mask_val: int) -> None:
             if isinstance(token_ids, int):
                 token_ids = [token_ids]
             ids.extend(token_ids)
@@ -174,6 +207,7 @@ class RustBPETokenizer:
             conversation = copy.deepcopy(conversation) # avoid mutating the original
             messages = conversation["messages"]
             assert messages[1]["role"] == "user", "System message must be followed by a user message"
+            assert isinstance(messages[0]["content"], str)
             messages[1]["content"] = messages[0]["content"] + "\n\n" + messages[1]["content"]
             messages = messages[1:]
         else:
@@ -245,7 +279,7 @@ class RustBPETokenizer:
         mask = mask[:max_tokens]
         return ids, mask
 
-    def visualize_tokenization(self, ids, mask, with_token_id=False):
+    def visualize_tokenization(self, ids: list[int], mask: list[int], with_token_id: bool = False) -> str:
         """Small helper function useful in debugging: visualize the tokenization of render_conversation"""
         RED = '\033[91m'
         GREEN = '\033[92m'
@@ -253,7 +287,7 @@ class RustBPETokenizer:
         GRAY = '\033[90m'
         """[Codex] Decoding one ID at a time reveals the training mask at subword boundaries.
             It adds Python calls and a single token may hold only part of a UTF-8 character."""
-        tokens = []
+        tokens: list[str] = []
         for i, (token_id, mask_val) in enumerate(zip(ids, mask)):
             token_str = self.decode([token_id])
             color = GREEN if mask_val == 1 else RED
@@ -262,7 +296,7 @@ class RustBPETokenizer:
                 tokens.append(f"{GRAY}({token_id}){RESET}")
         return '|'.join(tokens)
 
-    def render_for_completion(self, conversation):
+    def render_for_completion(self, conversation: Conversation) -> list[int]:
         """
         Used during Reinforcement Learning. In that setting, we want to
         render the conversation priming the Assistant for a completion.
@@ -286,13 +320,13 @@ class RustBPETokenizer:
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
 
-def get_tokenizer():
+def get_tokenizer() -> RustBPETokenizer:
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
     return RustBPETokenizer.from_directory(tokenizer_dir)
 
-def get_token_bytes(device="cpu"):
+def get_token_bytes(device: str | torch.device = "cpu") -> torch.Tensor:
     import torch
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
@@ -302,5 +336,5 @@ def get_token_bytes(device="cpu"):
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
     assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
     with open(token_bytes_path, "rb") as f:
-        token_bytes = torch.load(f, map_location=device)
+        token_bytes: torch.Tensor = torch.load(f, map_location=device)
     return token_bytes

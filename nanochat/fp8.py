@@ -69,8 +69,14 @@ subtly different floating-point rounding paths under torch.compile, since Induct
 generates a different graph. Numerics are bitwise identical in eager mode.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
+
 import torch
 import torch.nn as nn
+from torch import Tensor
 
 from nanochat.common import COMPUTE_DTYPE
 
@@ -79,7 +85,7 @@ EPS = 1e-12
 
 
 @torch.no_grad()
-def _to_fp8(x, fp8_dtype):
+def _to_fp8(x: Tensor, fp8_dtype: torch.dtype) -> tuple[Tensor, Tensor]:
     """Dynamically quantize a tensor to FP8 using tensorwise scaling.
 
     "Tensorwise" means one scalar scale for the entire tensor (as opposed to
@@ -109,7 +115,7 @@ def _to_fp8(x, fp8_dtype):
     return x_fp8, inv_scale
 
 
-def _to_col_major(x):
+def _to_col_major(x: Tensor) -> Tensor:
     """Rearrange a 2D tensor's memory to column-major layout.
 
     torch._scaled_mm requires its second operand in column-major layout.
@@ -118,6 +124,12 @@ def _to_col_major(x):
     strides, e.g. a [M, N] tensor gets strides (1, M) instead of (N, 1).
     """
     return x.t().contiguous().t()
+
+
+class _MatmulContext(Protocol):
+    saved_tensors: tuple[Tensor, Tensor, Tensor, Tensor]
+
+    def save_for_backward(self, *tensors: Tensor) -> None: ...
 
 
 # allow_in_graph tells torch.compile to treat this as an opaque operation —
@@ -132,7 +144,7 @@ class _Float8Matmul(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input_2d, weight):
+    def forward(ctx: _MatmulContext, input_2d: Tensor, weight: Tensor) -> Tensor:
         # Quantize both operands to e4m3 (higher precision format)
         input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
         weight_fp8, weight_inv = _to_fp8(weight, torch.float8_e4m3fn)
@@ -144,7 +156,7 @@ class _Float8Matmul(torch.autograd.Function):
         # input_fp8 is [B, K] contiguous = row-major (good for first arg)
         # weight_fp8 is [N, K] contiguous, so weight_fp8.t() is [K, N] with
         # strides (1, K) = column-major (good for second arg, no copy needed!)
-        output = torch._scaled_mm(
+        output = torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
             input_fp8,
             weight_fp8.t(),
             scale_a=input_inv,
@@ -157,8 +169,9 @@ class _Float8Matmul(torch.autograd.Function):
         )
         return output
 
+    # Autograd gives us one gradient because forward returns exactly one tensor.
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx: _MatmulContext, grad_output: Tensor) -> tuple[Tensor, Tensor]:  # pyright: ignore[reportIncompatibleMethodOverride]
         """[Codex] For Y = X @ W.T, each gradient at Y affects both the previous layer's activation
             X and the trainable W. The two products below reuse one quantized output
             gradient."""
@@ -171,7 +184,7 @@ class _Float8Matmul(torch.autograd.Function):
         # go_fp8 is [B, N] contiguous = row-major, good for first arg
         # w_fp8 is [N, K] contiguous = row-major, need column-major for second arg
         w_col = _to_col_major(w_fp8)
-        grad_input = torch._scaled_mm(
+        grad_input = torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
             go_fp8,
             w_col,
             scale_a=go_inv,
@@ -187,7 +200,7 @@ class _Float8Matmul(torch.autograd.Function):
         # so we must call .contiguous() to physically rearrange the memory.
         go_T = go_fp8.t().contiguous()  # [N, B] row-major
         in_col = _to_col_major(in_fp8)    # [B, K] column-major
-        grad_weight = torch._scaled_mm(
+        grad_weight = torch._scaled_mm(  # pyright: ignore[reportPrivateImportUsage]
             go_T,
             in_col,
             scale_a=go_inv,
@@ -209,7 +222,7 @@ class Float8Linear(nn.Linear):
     Only the matmul is performed in FP8 via the _Float8Matmul autograd function.
     """
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
         # reduced precision input, and we no longer rely on autocast to do this.
         input = input.to(COMPUTE_DTYPE)
@@ -217,14 +230,17 @@ class Float8Linear(nn.Linear):
             all tokens. Restore the original leading axes before the residual addition."""
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
-        output = _Float8Matmul.apply(input_2d, self.weight)
+        output = cast(Tensor, _Float8Matmul.apply(input_2d, self.weight))
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)
         return output
 
+    if TYPE_CHECKING:
+        def __call__(self, input: Tensor) -> Tensor: ...
+
     @classmethod
-    def from_float(cls, mod):
+    def from_float(cls, mod: nn.Linear) -> Float8Linear:
         """Create Float8Linear from nn.Linear, sharing the same weight and bias.
 
         Uses meta device to avoid allocating a temporary weight tensor — we
@@ -245,7 +261,7 @@ class Float8LinearConfig:
     """Minimal config matching torchao's API. Only tensorwise recipe is supported."""
 
     @staticmethod
-    def from_recipe_name(recipe_name):
+    def from_recipe_name(recipe_name: str) -> Float8LinearConfig:
         if recipe_name != "tensorwise":
             raise ValueError(
                 f"Only 'tensorwise' recipe is supported, got '{recipe_name}'. "
@@ -254,7 +270,15 @@ class Float8LinearConfig:
         return Float8LinearConfig()
 
 
-def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
+ModuleT = TypeVar("ModuleT", bound=nn.Module)
+
+
+def convert_to_float8_training(
+    module: ModuleT,
+    *,
+    config: Float8LinearConfig | None = None,
+    module_filter_fn: Callable[[nn.Linear, str], bool] | None = None,
+) -> ModuleT:
     """Replace nn.Linear layers with Float8Linear throughout a module.
 
     Walks the module tree in post-order (children before parents) and swaps
@@ -270,7 +294,7 @@ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
     """
     """[Codex] Visit nested blocks once before training. The trainer can filter out small layers
         where quantization and rearranging memory could outweigh the faster matrix multiply."""
-    def _convert(mod, prefix=""):
+    def _convert(mod: nn.Module, prefix: str = "") -> None:
         for name, child in mod.named_children():
             fqn = f"{prefix}.{name}" if prefix else name
             _convert(child, fqn)

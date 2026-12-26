@@ -5,12 +5,17 @@ metadata and often also evaluation criteria.
 Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 """
 
+from __future__ import annotations
+
 import os
 import json
 import random
 import urllib.request
+from collections.abc import Sequence
+from typing import Any, Generic, Literal, Protocol, TypeVar
 
 import numpy as np
+from numpy.typing import NDArray
 import pyarrow as pa
 import pyarrow.parquet as pq
 from filelock import FileLock
@@ -24,30 +29,30 @@ class HubDataset:
     Table and offers lazy row access and a seeded shuffle.
     """
 
-    def __init__(self, table, permutation=None):
+    def __init__(self, table: pa.Table, permutation: NDArray[np.int64] | None = None) -> None:
         self.table = table
         self.permutation = permutation
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.table.num_rows
 
-    def shuffle(self, seed):
+    def shuffle(self, seed: int) -> HubDataset:
         # matches datasets.Dataset.shuffle(seed=seed) exactly, row order comes out identical
         """[Codex] Keep the Arrow data in place. Only the ordering takes extra memory, one integer
             per row. A fixed seed makes two processes agree on which example comes first."""
         permutation = np.random.default_rng(seed).permutation(len(self))
         return HubDataset(self.table, permutation)
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict[str, Any]:
         """[Codex] Translate the visible index once, then materialize just this row as Python
             objects. Repeated scalar conversion costs CPU time but avoids keeping a second
             copy of the whole dataset in Python."""
         physical_index = index if self.permutation is None else int(self.permutation[index])
-        row = {column: self.table[column][physical_index].as_py() for column in self.table.column_names}
+        row: dict[str, Any] = {column: self.table[column][physical_index].as_py() for column in self.table.column_names}
         return row
 
 
-def load_hub_dataset(repo_id, subset="default", split="train"):
+def load_hub_dataset(repo_id: str, subset: str = "default", split: str = "train") -> HubDataset:
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
     Every dataset on the hub has an auto-generated parquet export. We list the parquet
@@ -69,8 +74,8 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
             if not os.path.exists(manifest_path):
                 listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"
                 with urllib.request.urlopen(listing_url) as response:
-                    shard_urls = json.loads(response.read())
-                filenames = []
+                    shard_urls: list[str] = json.loads(response.read())
+                filenames: list[str] = []
                 for shard_index, shard_url in enumerate(shard_urls):
                     filename = f"{shard_index:05d}.parquet"
                     print(f"Downloading {shard_url} ...")
@@ -96,12 +101,24 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     return HubDataset(table)
 
 
-class Task:
+# Indexing a task, a mixture or a sequence returns the underlying example type.
+ExampleT = TypeVar("ExampleT")
+ItemT = TypeVar("ItemT", covariant=True)
+
+
+class ExampleSource(Protocol[ItemT]):
+    """Mixtures read examples from tasks without calling their grading methods."""
+
+    def __len__(self) -> int: ...
+    def __getitem__(self, index: int) -> ItemT: ...
+
+
+class Task(Generic[ExampleT]):
     """
     Base class of a Task. Allows for lightweight slicing of the underlying dataset.
     """
 
-    def __init__(self, start=0, stop=None, step=1):
+    def __init__(self, start: int = 0, stop: int | None = None, step: int = 1) -> None:
         # allows a lightweight logical view over a dataset
         assert start >= 0, f"Start must be non-negative, got {start}"
         assert stop is None or stop >= start, f"Stop should be greater than or equal to start, got {stop} and {start}"
@@ -111,17 +128,17 @@ class Task:
         self.step = step
 
     @property
-    def eval_type(self):
+    def eval_type(self) -> Literal["categorical", "generative"]:
         # one of 'generative' | 'categorical'
         raise NotImplementedError
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         raise NotImplementedError
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> ExampleT:
         raise NotImplementedError
 
-    def __len__(self):
+    def __len__(self) -> int:
         start = self.start
         stop = self.num_examples() if self.stop is None else self.stop
         step = self.step
@@ -132,7 +149,7 @@ class Task:
         assert num >= 0, f"Negative number of examples???: {num}" # prevent footguns
         return num
 
-    def __getitem__(self, index: int):
+    def __getitem__(self, index: int) -> ExampleT:
         assert isinstance(index, int), f"Index must be an integer, got {type(index)}"
         """[Codex] Map a slice position back to its source row with one multiply and one add.
             Subclasses can render just that example, even for a slice with millions of
@@ -141,17 +158,17 @@ class Task:
         conversation = self.get_example(physical_index)
         return conversation
 
-    def evaluate(self, problem, completion):
+    def evaluate(self, problem: ExampleT, completion: str, /) -> int:
         raise NotImplementedError
 
 
-class TaskMixture(Task):
+class TaskMixture(Task[ExampleT]):
     """
     For SFT Training it becomes useful to train on a mixture of datasets.
     Fun trick: if you wish to oversample any task, just pass it in multiple times in the list.
     """
 
-    def __init__(self, tasks, **kwargs):
+    def __init__(self, tasks: Sequence[ExampleSource[ExampleT]], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # tasks is a list of Task objects
         self.tasks = tasks
@@ -161,7 +178,7 @@ class TaskMixture(Task):
         """[Codex] Build a lookup table of pairs instead of copying conversations.
             This pays linear setup time and memory for constant-time selection of a source task
             and its row during training."""
-        self.index_map = []
+        self.index_map: list[tuple[int, int]] = []
         for task_idx, task_length in enumerate(self.lengths):
             for local_idx in range(task_length):
                 self.index_map.append((task_idx, local_idx))
@@ -173,10 +190,10 @@ class TaskMixture(Task):
         rng.shuffle(self.index_map)
         # Note: this is not the most elegant or best solution, but it's ok for now
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.num_conversations
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> ExampleT:
         """
         Access conversations according to a deterministic shuffle of all examples.
         This ensures tasks are mixed throughout training, regardless of dataset size.
@@ -186,22 +203,22 @@ class TaskMixture(Task):
         return self.tasks[task_idx][local_idx]
 
 
-class TaskSequence(Task):
+class TaskSequence(Task[ExampleT]):
     """
     For SFT Training sometimes we want to sequentially train on a list of tasks.
     This is useful for cases that require a training curriculum.
     """
 
-    def __init__(self, tasks, **kwargs):
+    def __init__(self, tasks: Sequence[ExampleSource[ExampleT]], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.tasks = tasks
         self.lengths = [len(task) for task in self.tasks]
         self.num_conversations = sum(self.lengths)
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.num_conversations
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> ExampleT:
         assert 0 <= index < self.num_conversations, f"Index {index} out of range for sequence with {self.num_conversations} conversations"
         """[Codex] Walk the task lengths, subtracting whole tasks until the index becomes local.
             This stores one count per task but may inspect every task for a single lookup."""
@@ -209,9 +226,10 @@ class TaskSequence(Task):
             if index < task_length:
                 return self.tasks[task_idx][index]
             index -= task_length
+        raise IndexError("Index exceeds the combined task lengths")
 
 
-def render_mc(question, letters, choices):
+def render_mc(question: str, letters: Sequence[str], choices: Sequence[str]) -> str:
     """
     The common multiple choice rendering format we will use.
 

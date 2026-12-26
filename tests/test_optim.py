@@ -9,6 +9,10 @@ dominates the runtime of this file).
 python -m pytest tests/test_optim.py -v
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, TypedDict
+
 import pytest
 import torch
 
@@ -17,8 +21,8 @@ import torch
 cuda_available = torch.cuda.is_available()
 pytestmark = pytest.mark.skipif(not cuda_available, reason="optimizer tests require CUDA")
 
-if cuda_available:
-    from nanochat.optim import MuonAdamW
+if cuda_available or TYPE_CHECKING:
+    from nanochat.optim import MuonAdamW, ParamGroup
 
 DEVICE = "cuda"
 
@@ -29,12 +33,16 @@ MUON_WIDE_SHAPE = (32, 64)
 MUON_TALL_SHAPE = (64, 32)
 
 
-def make_params_and_groups(seed=1337, offset=0.0, targets=None):
+def make_params_and_groups(
+    seed: int = 1337,
+    offset: float = 0.0,
+    targets: list[torch.Tensor] | None = None,
+) -> tuple[list[torch.nn.Parameter], list[ParamGroup]]:
     """The menagerie: small/large AdamW params, wide/tall Muon stacks."""
     """[Codex] A local generator produces the same starting tensors for a given seed.
         Adding a known offset lets us build a simple problem with an exact optimum."""
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    def rand(shape):
+    def rand(shape: tuple[int, ...]) -> torch.nn.Parameter:
         base = torch.randn(shape, generator=gen, device=DEVICE) * 0.05
         return torch.nn.Parameter(base + offset)
     params = [rand(ADAMW_SMALL_SHAPE), rand(ADAMW_LARGE_SHAPE)]
@@ -42,7 +50,7 @@ def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     params += [rand(MUON_TALL_SHAPE) for _ in range(2)]
     """[Codex] Group Muon matrices by shape so each group can be stacked for batched products.
         Wide and tall inputs exercise both orientations of the orthogonalization step."""
-    groups = [
+    groups: list[ParamGroup] = [
         dict(kind="adamw", params=params[0:1], lr=0.02, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         dict(kind="adamw", params=params[1:2], lr=0.02, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.0),
         dict(kind="muon", params=params[2:5], lr=0.02, momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=0.0),
@@ -51,9 +59,16 @@ def make_params_and_groups(seed=1337, offset=0.0, targets=None):
     return params, groups
 
 
-def test_adamw_matches_torch_reference():
+class AdamWSettings(TypedDict):
+    lr: float
+    betas: tuple[float, float]
+    eps: float
+    weight_decay: float
+
+
+def test_adamw_matches_torch_reference() -> None:
     """Our fused AdamW must agree with torch.optim.AdamW (both decoupled wd)."""
-    hypers = dict(lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
+    hypers = AdamWSettings(lr=0.01, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
     p_ours = torch.nn.Parameter(torch.randn(64, 32, device=DEVICE))
     p_ref = torch.nn.Parameter(p_ours.detach().clone())
     opt_ours = MuonAdamW([dict(kind="adamw", params=[p_ours], **hypers)])
@@ -70,7 +85,7 @@ def test_adamw_matches_torch_reference():
     torch.testing.assert_close(p_ours, p_ref, rtol=1e-5, atol=1e-6)
 
 
-def test_determinism():
+def test_determinism() -> None:
     """Two identical runs must produce bitwise identical parameters."""
     """[Codex] Rebuild the optimizer so its state also starts fresh.
         Cloning final values preserves a snapshot for a bitwise comparison after the second run."""
@@ -88,7 +103,7 @@ def test_determinism():
         assert torch.equal(pa, pb)
 
 
-def test_convergence():
+def test_convergence() -> None:
     """Optimizing distance-to-target must actually approach the target."""
     targets_params, _ = make_params_and_groups(seed=999)
     targets = [p.detach().clone() for p in targets_params]
@@ -96,7 +111,7 @@ def test_convergence():
     opt = MuonAdamW(groups)
     """[Codex] Measuring each distance with item() synchronizes the GPU. Do it only at the ends of
         the experiment and supply the quadratic loss gradient directly each step."""
-    def distances():
+    def distances() -> list[float]:
         return [(p.detach() - t).norm().item() for p, t in zip(params, targets)]
     initial = distances()
     for _ in range(50):
@@ -109,7 +124,7 @@ def test_convergence():
         assert torch.isfinite(params[i]).all()
 
 
-def test_muon_update_is_orthogonalized():
+def test_muon_update_is_orthogonalized() -> None:
     """
     The very first Muon update (zero momentum state) of a full-rank gradient
     should be (near) semi-orthogonal after the polar iteration: its nonzero

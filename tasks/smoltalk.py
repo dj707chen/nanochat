@@ -4,12 +4,16 @@ https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk
 We use the "smol" version, which is more appropriate for smaller models.
 """
 
+from typing import Any
+
+from nanochat.conversation import Conversation, Message
+
 from tasks.common import Task, load_hub_dataset
 
-class SmolTalk(Task):
+class SmolTalk(Task[Conversation]):
     """ smol-smoltalk dataset. train is 460K rows, test is 24K rows. """
 
-    def __init__(self, split, **kwargs):
+    def __init__(self, split: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         assert split in ["train", "test"], "SmolTalk split must be train|test"
         """[Codex] Load and shuffle once per task instance. Keeping the row count lets the task
@@ -17,12 +21,12 @@ class SmolTalk(Task):
         self.ds = load_hub_dataset("HuggingFaceTB/smol-smoltalk", split=split).shuffle(seed=42)
         self.length = len(self.ds)
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.length
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> Conversation:
         row = self.ds[index]
-        messages = row["messages"]
+        messages: list[Message] = row["messages"]
         # ---------------------------------------------------------------------
         # sanity checking asserts here
         # TODO: we could remove these asserts later, for now just don't want any footguns
@@ -48,7 +52,7 @@ class SmolTalk(Task):
         # create and return the Conversation object (ok to emit the system message too)
         """[Codex] Return the original turns, including any system instruction.
             No formatted prompt string or token array is allocated here."""
-        conversation = {
+        conversation: Conversation = {
             "messages": messages,
         }
         return conversation

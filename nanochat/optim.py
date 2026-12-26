@@ -9,6 +9,10 @@ Adapted from: https://github.com/KellerJordan/modded-nanogpt
 Further contributions from @karpathy and @chrisjmccormick.
 """
 
+from __future__ import annotations
+
+from typing import Any, TypedDict, cast
+
 import torch
 import torch.distributed as dist
 from torch import Tensor
@@ -60,7 +64,8 @@ def adamw_step_fused(
     # Compute update and apply
     denom = (exp_avg_sq32 / bias2).sqrt() + eps_t
     step_size = lr_t / bias1
-    p32.add_(exp_avg32 / denom, alpha=-step_size)
+    # PyTorch accepts a zero-dimensional tensor here. Keeping it on the graph avoids .item().
+    p32.add_(exp_avg32 / denom, alpha=-step_size)  # pyright: ignore[reportArgumentType]
     # Write back (no-ops in the common case where everything is already fp32)
     p.copy_(p32)
     exp_avg.copy_(exp_avg32)
@@ -195,6 +200,39 @@ def muon_step_fused(
 
 # -----------------------------------------------------------------------------
 
+# PyTorch adds optimizer-specific options to each parameter group.
+ParamGroup = dict[str, Any]
+
+
+class GradSlice(TypedDict):
+    future: torch.futures.Future | None
+    grad_slice: Tensor
+    is_small: bool
+
+
+class AdamWReduction(TypedDict):
+    param_infos: dict[Tensor, GradSlice]
+
+
+class MuonReduction(TypedDict):
+    future: torch.futures.Future | None
+    grad_chunk: Tensor
+    stacked_grads: Tensor | None
+    chunk_size: int
+
+
+class Gather(TypedDict):
+    future: torch.futures.Future | None
+    params: list[Tensor] | None
+    stacked_params: Tensor | None
+
+
+def _async_future(work: dist.Work | None) -> torch.futures.Future:
+    # All callers use async_op=True, which returns a work handle.
+    assert work is not None
+    return work.get_future()
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """
     Combined optimizer: Muon for 2D matrix params, AdamW for others.
@@ -271,7 +309,7 @@ class MuonAdamW(torch.optim.Optimizer):
             - For AdamW groups: 'lr', 'betas', 'eps', 'weight_decay'
             - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
     """
-    def __init__(self, param_groups: list[dict]):
+    def __init__(self, param_groups: list[ParamGroup]) -> None:
         super().__init__(param_groups, defaults={})
         # 0-D CPU tensors to avoid torch.compile recompilation when values change
         self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -285,9 +323,9 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
 
-    def _reduce_adamw(self, group: dict, world_size: int) -> dict:
+    def _reduce_adamw(self, group: ParamGroup, world_size: int) -> AdamWReduction:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
-        param_infos = {}
+        param_infos: dict[Tensor, GradSlice] = {}
         for p in group['params']:
             grad = p.grad
             """[Codex] Single-device runs keep the complete gradient.
@@ -295,11 +333,11 @@ class MuonAdamW(torch.optim.Optimizer):
                 communication needed to stitch small updates back together."""
             if world_size == 1:
                 # Single rank: no communication, update the full param in place
-                param_infos[p] = dict(future=None, grad_slice=grad, is_small=True)
+                param_infos[p] = GradSlice(future=None, grad_slice=grad, is_small=True)
             elif p.numel() < 1024:
                 # Small params: all_reduce (no scatter/gather needed)
-                future = dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True).get_future()
-                param_infos[p] = dict(future=future, grad_slice=grad, is_small=True)
+                future = _async_future(dist.all_reduce(grad, op=dist.ReduceOp.AVG, async_op=True))
+                param_infos[p] = GradSlice(future=future, grad_slice=grad, is_small=True)
             else:
                 """[Codex] Average gradients across workers but keep only this rank's rows.
                     AdamW updates coordinates independently, so each worker only needs optimizer
@@ -307,17 +345,17 @@ class MuonAdamW(torch.optim.Optimizer):
                 assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
                 rank_size = grad.shape[0] // world_size
                 grad_slice = torch.empty_like(grad[:rank_size])
-                future = dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True).get_future()
-                param_infos[p] = dict(future=future, grad_slice=grad_slice, is_small=False)
-        return dict(param_infos=param_infos)
+                future = _async_future(dist.reduce_scatter_tensor(grad_slice, grad, op=dist.ReduceOp.AVG, async_op=True))
+                param_infos[p] = GradSlice(future=future, grad_slice=grad_slice, is_small=False)
+        return AdamWReduction(param_infos=param_infos)
 
-    def _reduce_muon(self, group: dict, world_size: int) -> dict:
+    def _reduce_muon(self, group: ParamGroup, world_size: int) -> MuonReduction:
         """Launch async reduce op for Muon group. Returns info dict."""
         params = group['params']
         if world_size == 1:
             # Single rank: this rank owns all params, the stacked grads are the "chunk"
             grad_chunk = torch.stack([p.grad for p in params])
-            return dict(future=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
+            return MuonReduction(future=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
         """[Codex] Muon's matrix products couple rows and columns. Distribute whole matrices among
             ranks. Rounding the count up makes all communication buffers equal in size."""
         chunk_size = (len(params) + world_size - 1) // world_size
@@ -334,11 +372,18 @@ class MuonAdamW(torch.optim.Optimizer):
 
         # Reduce_scatter to get this rank's chunk
         grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        future = dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True).get_future()
+        future = _async_future(dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True))
 
-        return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
+        return MuonReduction(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
 
-    def _compute_adamw(self, group: dict, info: dict, gather_list: list, rank: int, world_size: int) -> None:
+    def _compute_adamw(
+        self,
+        group: ParamGroup,
+        info: AdamWReduction,
+        gather_list: list[Gather],
+        rank: int,
+        world_size: int,
+    ) -> None:
         """Wait for reduce, compute AdamW updates, launch gathers for large params."""
         param_infos = info['param_infos']
         for p in group['params']:
@@ -384,10 +429,16 @@ class MuonAdamW(torch.optim.Optimizer):
                 Start reconstructing it as soon as the local rows are ready and defer waiting
                 until the final phase."""
             if not pinfo['is_small']:
-                future = dist.all_gather_into_tensor(p, p_slice, async_op=True).get_future()
-                gather_list.append(dict(future=future, params=None))
+                future = _async_future(dist.all_gather_into_tensor(p, p_slice, async_op=True))
+                gather_list.append(Gather(future=future, params=None, stacked_params=None))
 
-    def _compute_muon(self, group: dict, info: dict, gather_list: list, rank: int) -> None:
+    def _compute_muon(
+        self,
+        group: ParamGroup,
+        info: MuonReduction,
+        gather_list: list[Gather],
+        rank: int,
+    ) -> None:
         """Wait for reduce, compute Muon updates, launch gather."""
         if info['future'] is not None:
             info['future'].wait()
@@ -413,7 +464,7 @@ class MuonAdamW(torch.optim.Optimizer):
             state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
-        stacked_owned = None
+        stacked_owned: Tensor | None = None
         if num_owned > 0:
             owned_params = [params[start_idx + i] for i in range(num_owned)]
             stacked_owned = torch.stack(owned_params)
@@ -434,12 +485,12 @@ class MuonAdamW(torch.optim.Optimizer):
 
         if info['stacked_grads'] is None:
             # Single rank: no gather needed, the updated stack maps directly onto the params
-            gather_list.append(dict(future=None, stacked_params=stacked_owned, params=params))
+            gather_list.append(Gather(future=None, stacked_params=stacked_owned, params=params))
             return
 
         # Build the input buffer for all_gather
         updated_params = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        if num_owned > 0:
+        if stacked_owned is not None:
             updated_params[:num_owned].copy_(stacked_owned)
         if num_owned < chunk_size:
             updated_params[num_owned:].zero_()
@@ -447,10 +498,10 @@ class MuonAdamW(torch.optim.Optimizer):
         """[Codex] The gradient reduction is complete. Reuse that allocation to collect the new
             weights, avoiding another full stack of matrices at peak memory use."""
         stacked_params = info["stacked_grads"]
-        future = dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True).get_future()
-        gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
+        future = _async_future(dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True))
+        gather_list.append(Gather(future=future, stacked_params=stacked_params, params=params))
 
-    def _finish_gathers(self, gather_list: list) -> None:
+    def _finish_gathers(self, gather_list: list[Gather]) -> None:
         """Wait for all gathers and copy Muon params back."""
         for info in gather_list:
             if info["future"] is not None:
@@ -459,13 +510,17 @@ class MuonAdamW(torch.optim.Optimizer):
                 """[Codex] Unbind gives views into the gathered stack.
                     Copy the real entries back as a group so existing module parameters retain
                     their identities and padding never reaches the model."""
-                torch._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
+                assert info["stacked_params"] is not None
+                torch._foreach_copy_(  # pyright: ignore[reportPrivateImportUsage]
+                    info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0))
+                )
 
     """[Codex] This is the optimizer boundary.
         Backward populated .grad earlier. Updating weights under no_grad avoids building a second
         graph through the optimization algorithm itself."""
+    # This optimizer consumes existing gradients and has no closure argument.
     @torch.no_grad()
-    def step(self):
+    def step(self) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
         # On a single rank (no multi-rank process group), all communication is skipped
         if dist.is_available() and dist.is_initialized():
             rank = dist.get_rank()
@@ -475,7 +530,7 @@ class MuonAdamW(torch.optim.Optimizer):
             world_size = 1
 
         # Phase 1: launch all async reduce ops
-        reduce_infos: list[dict] = []
+        reduce_infos: list[AdamWReduction | MuonReduction] = []
         for group in self.param_groups:
             if group['kind'] == 'adamw':
                 reduce_infos.append(self._reduce_adamw(group, world_size))
@@ -485,12 +540,12 @@ class MuonAdamW(torch.optim.Optimizer):
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
 
         # Phase 2: wait for reduces, compute updates, launch gathers
-        gather_list: list[dict] = []
+        gather_list: list[Gather] = []
         for group, info in zip(self.param_groups, reduce_infos):
             if group['kind'] == 'adamw':
-                self._compute_adamw(group, info, gather_list, rank, world_size)
+                self._compute_adamw(group, cast(AdamWReduction, info), gather_list, rank, world_size)
             elif group['kind'] == 'muon':
-                self._compute_muon(group, info, gather_list, rank)
+                self._compute_muon(group, cast(MuonReduction, info), gather_list, rank)
             else:
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
 

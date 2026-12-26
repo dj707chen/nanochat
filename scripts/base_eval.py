@@ -26,12 +26,15 @@ import random
 import zipfile
 import tempfile
 import argparse
+from typing import TypedDict
+
 import torch
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
-from nanochat.tokenizer import get_token_bytes
+from nanochat.gpt import GPT
+from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.checkpoint_manager import load_model
-from nanochat.core_eval import evaluate_task
+from nanochat.core_eval import Example, TaskMeta, evaluate_task
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
@@ -42,7 +45,7 @@ from nanochat.engine import Engine
 EVAL_BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
 
 
-def place_eval_bundle(file_path):
+def place_eval_bundle(file_path: str) -> None:
     """Unzip eval_bundle.zip and place it in the base directory."""
     base_dir = get_base_dir()
     eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
@@ -56,7 +59,18 @@ def place_eval_bundle(file_path):
     print0(f"Placed eval_bundle directory at {eval_bundle_dir}")
 
 
-def evaluate_core(model, tokenizer, device, max_per_task=-1):
+class CoreResults(TypedDict):
+    results: dict[str, float]
+    centered_results: dict[str, float]
+    core_metric: float
+
+
+def evaluate_core(
+    model: GPT,
+    tokenizer: RustBPETokenizer,
+    device: torch.device,
+    max_per_task: int = -1,
+) -> CoreResults:
     """
     Evaluate a base model on the CORE benchmark.
     Returns dict with results, centered_results, and core_metric.
@@ -78,7 +92,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 
     """[Codex] Tasks differ in how often guessing succeeds. Read their chance accuracies once so
         scores can later be put on a common zero-to-one reference scale."""
-    random_baselines = {}
+    random_baselines: dict[str, float] = {}
     with open(eval_meta_data, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -87,14 +101,14 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
             random_baselines[task_name] = float(random_baseline)
 
     # Evaluate each task
-    results = {}
-    centered_results = {}
+    results: dict[str, float] = {}
+    centered_results: dict[str, float] = {}
     for task in tasks:
         start_time = time.time()
         label = task['label']
         """[Codex] A few-shot prompt spends some of its context on solved demonstrations.
             More demonstrations increase sequence length and the cost of each attention layer."""
-        task_meta = {
+        task_meta: TaskMeta = {
             'task_type': task['icl_task_type'],
             'dataset_uri': task['dataset_uri'],
             'num_fewshot': task['num_fewshot'][0],
@@ -104,7 +118,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 
         data_path = os.path.join(data_base_path, task_meta['dataset_uri'])
         with open(data_path, 'r', encoding='utf-8') as f:
-            data = [json.loads(line.strip()) for line in f]
+            data: list[Example] = [json.loads(line.strip()) for line in f]
 
         """[Codex] Shuffle with a fixed seed before taking a small test set.
             This saves model passes while preserving comparable examples between runs. The entire
@@ -128,7 +142,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     """[Codex] Weight each task equally. A benchmark with many examples therefore influences the
         final mean as much as one with fewer examples."""
     core_metric = sum(centered_results.values()) / len(centered_results)
-    out = {
+    out: CoreResults = {
         "results": results,
         "centered_results": centered_results,
         "core_metric": core_metric
@@ -138,7 +152,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 # -----------------------------------------------------------------------------
 # Main
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Base model evaluation")
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')
@@ -165,7 +179,7 @@ def main():
     """[Codex] Restore the configuration and tokenizer used for the selected checkpoint.
         The saved sequence length determines how many tokens fit in each row during BPB scoring."""
     model, tokenizer, meta = load_model("base", device, phase="eval", model_tag=args.model_tag, step=args.step)
-    sequence_len = meta["model_config"]["sequence_len"]
+    sequence_len: int = meta["model_config"]["sequence_len"]
     token_bytes = get_token_bytes(device=device)
     model_name = f"base_model (step {meta['step']})"
     model_slug = f"base_model_{meta['step']:06d}"
@@ -175,9 +189,9 @@ def main():
 
     # Results to log
     core_results = None
-    bpb_results = {}
-    samples = []
-    unconditioned_samples = []
+    bpb_results: dict[str, float] = {}
+    samples: list[str] = []
+    unconditioned_samples: list[str] = []
 
     # --- Sampling ---
     if 'sample' in eval_modes:
@@ -234,7 +248,7 @@ def main():
             print0(f"Adjusted split_tokens to {args.split_tokens} (must be divisible by {tokens_per_step})")
         steps = args.split_tokens // tokens_per_step
 
-        for split_name in ["train", "val"]:
+        for split_name in ("train", "val"):
             loader = tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, sequence_len, split_name, device=device)
             bpb = evaluate_bpb(model, loader, steps, token_bytes)
             bpb_results[split_name] = bpb

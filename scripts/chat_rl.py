@@ -19,9 +19,14 @@ torchrun --standalone --nproc_per_node=8 -m scripts.chat_rl -- --run=default
 import argparse
 import os
 import itertools
+from collections.abc import Iterator
+from typing import TypedDict
+
 import wandb
 import torch
 import torch.distributed as dist
+from torch import Tensor
+from nanochat.tokenizer import RustBPETokenizer
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type
 from nanochat.checkpoint_manager import save_checkpoint, load_model
 from nanochat.engine import Engine
@@ -91,7 +96,7 @@ print0(f"Calculated number of steps: {num_steps}")
     Saving a backward graph through each decode step would be expensive. Later we recompute log
     probabilities for the complete sequences in parallel."""
 @torch.no_grad()
-def get_batch():
+def get_batch() -> Iterator[tuple[list[list[int]], Tensor, Tensor, Tensor, Tensor]]:
     assistant_end = tokenizer.encode_special("<|assistant_end|>") # ok to use this token, it's only for padding and isn't used in the loss.
     rank_indices = range(ddp_rank, len(train_task), ddp_world_size) # each rank is responsible for different examples in the training data
     for example_idx in itertools.cycle(rank_indices):
@@ -103,13 +108,13 @@ def get_batch():
         # (i.e. keep the <|assistant_start|>, but delete everything after it)
         """[Codex] Remove the reference solution before encoding. Remember the boundary so the
             reward function grades only the generated part of each row."""
-        tokens = tokenizer.render_for_completion(conversation)
+        tokens: list[int] = tokenizer.render_for_completion(conversation)
         prefix_length = len(tokens)
 
         # Generate num_samples samples using batched generation, use loop to avoid OOMs
         model.eval() # ensure the model is in eval mode
-        generated_token_sequences = []
-        masks = []
+        generated_token_sequences: list[list[int]] = []
+        masks: list[list[int]] = []
         """[Codex] Bound cache memory by generating a few rows at a time. This integer division
             assumes the requested sample count is a multiple of the device batch size."""
         num_sampling_steps = args.num_samples // args.device_batch_size # go sequentially to prevent OOMs
@@ -129,7 +134,7 @@ def get_batch():
             masks.extend(masks_batch)
 
         # Calculate the rewards for each sample
-        rewards = []
+        reward_values: list[float] = []
         for sample_tokens in generated_token_sequences:
             # Get just the generated tokens (after the prompt)
             generated_tokens = sample_tokens[prefix_length:]
@@ -137,7 +142,7 @@ def get_batch():
             generated_text = tokenizer.decode(generated_tokens)
             # Calculate the reward
             reward = train_task.reward(conversation, generated_text)
-            rewards.append(reward)
+            reward_values.append(reward)
 
         # Pad the sequences so that their lengths (in time) match
         """[Codex] Pad to this problem's longest completion.
@@ -147,35 +152,47 @@ def get_batch():
         padded_generated_token_sequences = [seq + [assistant_end] * (max_length - len(seq)) for seq in generated_token_sequences]
         padded_masks = [mask + [0] * (max_length - len(mask)) for mask in masks]
         # Stack up the sequences and masks into PyTorch tensors
-        ids = torch.tensor(padded_generated_token_sequences, dtype=torch.long, device=device)
+        ids: Tensor = torch.tensor(padded_generated_token_sequences, dtype=torch.long, device=device)
         mask_ids = torch.tensor(padded_masks, dtype=torch.long, device=device)
         # Generate autoregressive inputs and targets to the Transformer
         """[Codex] Inputs and targets overlap in the original IDs.
             Clone the shifted slice before replacing ignored targets so those writes cannot
             corrupt the prompt in the input view."""
-        inputs = ids[:, :-1]
-        targets = ids[:, 1:].clone() # clone to avoid in-place modification:
+        inputs: Tensor = ids[:, :-1]
+        targets: Tensor = ids[:, 1:].clone() # clone to avoid in-place modification:
         targets[mask_ids[:, 1:] == 0] = -1 # <-- inplace modification right here. -1 is the ignore index
         # NOTE also that the Engine returns mask=0 for BOTH the prompt tokens AND the tool use tokens.
         # So we will (correctly) end up not training on the prompt tokens, or the tool use forced tokens.
-        rewards = torch.tensor(rewards, dtype=torch.float, device=device)
+        rewards: Tensor = torch.tensor(reward_values, dtype=torch.float, device=device)
         # Calculate the advantages by simply subtracting the mean (instead of z-score (x-mu)/sigma)
         """[Codex] Compare each solution with the others for the same problem. If all rewards are
             equal, every advantage is zero and this group contributes no policy gradient."""
         mu = rewards.mean()
-        advantages = rewards - mu
+        advantages: Tensor = rewards - mu
         # yield inputs/targets as (B, T) of ids and rewards as (B,) of floats
         yield generated_token_sequences, inputs, targets, rewards, advantages
 
 # -----------------------------------------------------------------------------
 # Simple evaluation loop for GSM8K pass@k
-def run_gsm8k_eval(task, tokenizer, engine,
-    max_examples=None,
-    num_samples=1,
-    max_completion_tokens=256,
-    temperature=0.0,
-    top_k=50
-):
+class Outcome(TypedDict):
+    is_correct: int
+
+
+class EvaluationRecord(TypedDict):
+    idx: int
+    outcomes: list[Outcome]
+
+
+def run_gsm8k_eval(
+    task: GSM8K,
+    tokenizer: RustBPETokenizer,
+    engine: Engine,
+    max_examples: int | None = None,
+    num_samples: int = 1,
+    max_completion_tokens: int = 256,
+    temperature: float = 0.0,
+    top_k: int | None = 50,
+) -> Iterator[EvaluationRecord]:
     """
     Evaluates GSM8K task and returns a list of records of evaluation outcomes.
     In a distributed setting, all ranks cooperate but this function will NOT
@@ -199,7 +216,7 @@ def run_gsm8k_eval(task, tokenizer, engine,
             top_k=top_k
         )
         # Check each sample for correctness
-        outcomes = []
+        outcomes: list[Outcome] = []
         for sample_tokens in generated_token_sequences:
             generated_tokens = sample_tokens[prefix_length:]
             generated_text = tokenizer.decode(generated_tokens)
@@ -208,7 +225,7 @@ def run_gsm8k_eval(task, tokenizer, engine,
                 "is_correct": is_correct
             })
         # A bit bloated because I wanted to do more complex logging at one point.
-        record = {
+        record: EvaluationRecord = {
             "idx": idx,
             "outcomes": outcomes,
         }
@@ -233,7 +250,7 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # Learning rate scheduler: simple rampdown to zero over num_steps
-def get_lr_multiplier(it):
+def get_lr_multiplier(it: int) -> float:
     lrm = 1.0 - it / num_steps
     return lrm
 
@@ -271,8 +288,8 @@ for step in range(num_steps):
         })
 
     # Forward/Backward on rollouts over multiple examples in the dataset
-    rewards_list = []
-    sequence_lengths = []
+    rewards_list: list[float] = []
+    sequence_lengths: list[int] = []
     """[Codex] Each problem contributes multiple backward passes to one update. Keeping the weights
         fixed until the end means the gradients score samples from the same policy."""
     for example_step in range(examples_per_rank):
@@ -294,7 +311,7 @@ for step in range(num_steps):
             """[Codex] Cross-entropy gives negative log probability.
                 Negate it and restore [B,T] so one scalar advantage can weight every model-chosen
                 token in the corresponding row."""
-            logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
+            logp: Tensor = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
             """[Codex] Positive advantage increases the incentive to repeat a sampled response.
                 Negative advantage pushes the other way. The mask excludes both the prompt and

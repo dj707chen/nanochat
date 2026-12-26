@@ -5,6 +5,8 @@ HubDataset parquet wrapper (in-memory, no network).
 python -m pytest tests/test_tasks.py -v
 """
 
+from typing import Any, TypedDict
+
 import numpy as np
 import pyarrow as pa
 from tasks.common import Task, TaskMixture, HubDataset, render_mc
@@ -12,22 +14,27 @@ from tasks.common import Task, TaskMixture, HubDataset, render_mc
 
 """[Codex] Tag each synthetic row with its source and index. This lets a test detect a missing or
     duplicated item without loading, formatting or tokenizing real questions."""
-class ToyTask(Task):
+class ToyExample(TypedDict):
+    i: int
+    tag: str
+
+
+class ToyTask(Task[ToyExample]):
     """A trivial task: example i is just {'i': i, 'tag': tag}."""
 
-    def __init__(self, n=10, tag="a", **kwargs):
+    def __init__(self, n: int = 10, tag: str = "a", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.n = n
         self.tag = tag
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.n
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> ToyExample:
         return {"i": index, "tag": self.tag}
 
 
-def test_task_full():
+def test_task_full() -> None:
     """[Codex] The first and last positions check both ends of the default half-open slice before we
         try offsets and strides."""
     task = ToyTask(n=10)
@@ -36,7 +43,7 @@ def test_task_full():
     assert task[9] == {"i": 9, "tag": "a"}
 
 
-def test_task_slicing():
+def test_task_slicing() -> None:
     # a view of [5, 10) has 5 examples and maps logical to physical indices
     task = ToyTask(n=10, start=5, stop=10)
     assert len(task) == 5
@@ -49,7 +56,7 @@ def test_task_slicing():
     assert [task[i]["i"] for i in range(4)] == [0, 3, 6, 9]
 
 
-def test_mixture_covers_all_examples_deterministically():
+def test_mixture_covers_all_examples_deterministically() -> None:
     mixture = TaskMixture([ToyTask(n=3, tag="a"), ToyTask(n=5, tag="b")])
     assert len(mixture) == 8
     examples = [mixture[i] for i in range(8)]
@@ -65,7 +72,7 @@ def test_mixture_covers_all_examples_deterministically():
     assert [ex["tag"] for ex in examples] != ["a"] * 3 + ["b"] * 5
 
 
-def test_mixture_oversampling():
+def test_mixture_oversampling() -> None:
     # passing a task twice doubles its examples
     """[Codex] Repeating a source gives it more draws per pass.
         Even identical examples contribute separate entries to the mixture's index table."""
@@ -73,7 +80,7 @@ def test_mixture_oversampling():
     assert len(mixture) == 6
 
 
-def test_hub_dataset_rows():
+def test_hub_dataset_rows() -> None:
     """[Codex] An in-memory Arrow table exercises conversion to a Python row without a network
         download or a Parquet file."""
     table = pa.table({"x": list(range(100)), "y": [str(i) for i in range(100)]})
@@ -82,7 +89,7 @@ def test_hub_dataset_rows():
     assert ds[7] == {"x": 7, "y": "7"}
 
 
-def test_hub_dataset_shuffle_matches_numpy():
+def test_hub_dataset_shuffle_matches_numpy() -> None:
     # the shuffle must reproduce datasets.Dataset.shuffle(seed) exactly,
     # which is a np.random.default_rng(seed) permutation
     table = pa.table({"x": list(range(100))})
@@ -95,7 +102,7 @@ def test_hub_dataset_shuffle_matches_numpy():
     assert HubDataset(table)[0] == {"x": 0}
 
 
-def test_render_mc_letter_binding():
+def test_render_mc_letter_binding() -> None:
     """[Codex] Spacing affects tokenization. A bare letter after '=' should match the form of the
         single-letter answer used for categorical scoring."""
     query = render_mc("What is 1+1?", ("A", "B"), ("1", "2"))

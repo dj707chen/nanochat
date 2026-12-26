@@ -16,13 +16,36 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
 """
 
+from collections.abc import Iterator
+from typing import Literal, TypedDict
+
 import torch
+from torch import Tensor
 import pyarrow.parquet as pq
 
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
+from nanochat.tokenizer import RustBPETokenizer
 
-def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+
+class _LegacyState(TypedDict):
+    pq_idx: int
+    rg_idx: int
+
+
+class LoaderState(_LegacyState):
+    # Checkpoints written before epoch tracking contain only the two indices.
+    epoch: int
+
+
+ResumeState = LoaderState | _LegacyState
+
+
+def _document_batches(
+    split: Literal["train", "val"],
+    resume_state_dict: ResumeState | None,
+    tokenizer_batch_size: int,
+) -> Iterator[tuple[list[str], tuple[int, int, int]]]:
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
@@ -69,7 +92,7 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
                 rg = pf.read_row_group(rg_idx)
                 """[Codex] Convert one column to Python strings per row group. Smaller tokenizer
                     batches bound the working set passed to each parallel encoding call."""
-                batch = rg.column('text').to_pylist()
+                batch: list[str] = rg.column('text').to_pylist()
                 for i in range(0, len(batch), tokenizer_batch_size):
                     yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
                 rg_idx += ddp_world_size
@@ -79,11 +102,16 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
 
 
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
-    tokenizer, B, T, split,
-    tokenizer_threads=4, tokenizer_batch_size=128,
-    device="cuda", resume_state_dict=None,
-    buffer_size=1000
-):
+    tokenizer: RustBPETokenizer,
+    B: int,
+    T: int,
+    split: Literal["train", "val"],
+    tokenizer_threads: int = 4,
+    tokenizer_batch_size: int = 128,
+    device: str | torch.device = "cuda",
+    resume_state_dict: ResumeState | None = None,
+    buffer_size: int = 1000,
+) -> Iterator[tuple[Tensor, Tensor, LoaderState]]:
     """
     BOS-aligned dataloader with Best-Fit Cropping.
 
@@ -107,16 +135,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     row_capacity = T + 1
     batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
     bos_token = tokenizer.get_bos_token_id()
-    doc_buffer = []
+    doc_buffer: list[list[int]] = []
     pq_idx, rg_idx, epoch = 0, 0, 1
 
-    def refill_buffer():
+    def refill_buffer() -> None:
         nonlocal pq_idx, rg_idx, epoch
         doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
         """[Codex] Prepend a document boundary once per document.
             Batch encoding amortizes calls into the tokenizer, while more threads compete with
             other training processes for CPU time."""
-        token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
+        token_lists: list[list[int]] = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
 
@@ -130,8 +158,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device) # on-device buffer
     cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
     cpu_targets = cpu_buffer[B * T:].view(B, T)
-    inputs = gpu_buffer[:B * T].view(B, T)
-    targets = gpu_buffer[B * T:].view(B, T)
+    inputs: Tensor = gpu_buffer[:B * T].view(B, T)
+    targets: Tensor = gpu_buffer[B * T:].view(B, T)
 
     while True:
         for row_idx in range(B):
@@ -174,14 +202,26 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
 
-        state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+        state_dict: LoaderState = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
         """[Codex] Submit one copy for both arrays. The asynchronous flag follows use_cuda above.
             Actual overlap with computation depends on the source memory and backend."""
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, state_dict
 
-def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
+def tokenizing_distributed_data_loader_bos_bestfit(
+    tokenizer: RustBPETokenizer,
+    B: int,
+    T: int,
+    split: Literal["train", "val"],
+    tokenizer_threads: int = 4,
+    tokenizer_batch_size: int = 128,
+    device: str | torch.device = "cuda",
+    resume_state_dict: ResumeState | None = None,
+    buffer_size: int = 1000,
+) -> Iterator[tuple[Tensor, Tensor]]:
     """Helper that omits state_dict from yields."""
-    for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
+    for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        tokenizer, B, T, split, tokenizer_threads, tokenizer_batch_size, device, resume_state_dict, buffer_size,
+    ):
         yield inputs, targets

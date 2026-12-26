@@ -7,6 +7,7 @@ python -m pytest tests/test_tokenizer.py -v
 """
 
 import pytest
+from nanochat.conversation import Conversation
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
 
 # a small corpus is enough to exercise the BPE machinery
@@ -23,16 +24,16 @@ CORPUS = [
 """[Codex] Share one trained tokenizer across this module. The small merge budget keeps training
     quick and the extra vocabulary slots reserve space for conversation markers."""
 @pytest.fixture(scope="module")
-def tokenizer():
+def tokenizer() -> RustBPETokenizer:
     vocab_size = 256 + len(SPECIAL_TOKENS) + 35 # bytes + specials + a few merges
     return RustBPETokenizer.train_from_iterator(iter(CORPUS), vocab_size)
 
 
-def test_vocab_size(tokenizer):
+def test_vocab_size(tokenizer: RustBPETokenizer) -> None:
     assert tokenizer.get_vocab_size() == 256 + len(SPECIAL_TOKENS) + 35
 
 
-def test_encode_decode_roundtrip(tokenizer):
+def test_encode_decode_roundtrip(tokenizer: RustBPETokenizer) -> None:
     """[Codex] Unfamiliar words can take more tokens. Starting with every byte still lets the
         decoder recover the exact string, including multibyte characters."""
     for text in ["hello world", "naïve café 你好 🙂", "unseen tokens: zqxjkv"]:
@@ -40,7 +41,7 @@ def test_encode_decode_roundtrip(tokenizer):
         assert tokenizer.decode(ids) == text
 
 
-def test_special_tokens(tokenizer):
+def test_special_tokens(tokenizer: RustBPETokenizer) -> None:
     # all special tokens encode to a unique single id
     ids = [tokenizer.encode_special(t) for t in SPECIAL_TOKENS]
     assert len(set(ids)) == len(SPECIAL_TOKENS)
@@ -52,7 +53,7 @@ def test_special_tokens(tokenizer):
     assert len(ids) > 1, "special token strings in plain text should not collapse to one token"
 
 
-def test_encode_prepend_append(tokenizer):
+def test_encode_prepend_append(tokenizer: RustBPETokenizer) -> None:
     """[Codex] Test the boundary markers separately from the variable number of BPE tokens used for
         the word in between."""
     bos = tokenizer.get_bos_token_id()
@@ -61,17 +62,19 @@ def test_encode_prepend_append(tokenizer):
     assert ids[-1] == tokenizer.encode_special("<|user_end|>")
 
 
-def test_encode_batch(tokenizer):
+def test_encode_batch(tokenizer: RustBPETokenizer) -> None:
     """[Codex] Batch encoding can amortize calls into the tokenizer. Compare the first row against a
         single-string call to check that this optimization preserves token IDs."""
     texts = ["hello", "world"]
     ids = tokenizer.encode(texts)
     assert isinstance(ids, list) and len(ids) == 2
     assert ids[0] == tokenizer.encode("hello")
+    assert tokenizer("hello") == ids[0]
+    assert tokenizer(texts) == ids
 
 
-def test_render_conversation_masks(tokenizer):
-    conversation = {"messages": [
+def test_render_conversation_masks(tokenizer: RustBPETokenizer) -> None:
+    conversation: Conversation = {"messages": [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello!"},
         {"role": "user", "content": "bye"},
@@ -95,14 +98,14 @@ def test_render_conversation_masks(tokenizer):
     assert all(m == 0 for i, m in zip(ids, mask) if i == user_start)
 
 
-def test_render_conversation_system_message_merged(tokenizer):
+def test_render_conversation_system_message_merged(tokenizer: RustBPETokenizer) -> None:
     """[Codex] Two equivalent inputs should produce identical IDs and supervision. This checks the
         separator used when a system instruction becomes part of the first user turn."""
-    without_system = {"messages": [
+    without_system: Conversation = {"messages": [
         {"role": "user", "content": "sys prompt\n\nhi"},
         {"role": "assistant", "content": "yo"},
     ]}
-    with_system = {"messages": [
+    with_system: Conversation = {"messages": [
         {"role": "system", "content": "sys prompt"},
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "yo"},
@@ -110,9 +113,9 @@ def test_render_conversation_system_message_merged(tokenizer):
     assert tokenizer.render_conversation(with_system) == tokenizer.render_conversation(without_system)
 
 
-def test_render_conversation_tool_parts(tokenizer):
+def test_render_conversation_tool_parts(tokenizer: RustBPETokenizer) -> None:
     # python tool calls are supervised, python outputs (come from the interpreter) are not
-    conversation = {"messages": [
+    conversation: Conversation = {"messages": [
         {"role": "user", "content": "add"},
         {"role": "assistant", "content": [
             {"type": "text", "text": "sure"},
@@ -134,8 +137,8 @@ def test_render_conversation_tool_parts(tokenizer):
     assert all(m == 0 for m in mask[start:end + 1])
 
 
-def test_render_conversation_truncation(tokenizer):
-    conversation = {"messages": [
+def test_render_conversation_truncation(tokenizer: RustBPETokenizer) -> None:
+    conversation: Conversation = {"messages": [
         {"role": "user", "content": "hello " * 100},
         {"role": "assistant", "content": "world " * 100},
     ]}
@@ -145,8 +148,8 @@ def test_render_conversation_truncation(tokenizer):
     assert len(ids) == 32 and len(mask) == 32
 
 
-def test_render_for_completion(tokenizer):
-    conversation = {"messages": [
+def test_render_for_completion(tokenizer: RustBPETokenizer) -> None:
+    conversation: Conversation = {"messages": [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "this gets stripped"},
     ]}

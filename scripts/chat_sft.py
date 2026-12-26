@@ -14,6 +14,9 @@ import argparse
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
+from collections.abc import Callable, Collection, Iterator
+from typing import Literal, cast
+
 import wandb
 import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
@@ -23,6 +26,8 @@ from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
 from nanochat.flash_attention import HAS_FA3
 from nanochat.engine import Engine
+from nanochat.gpt import GPT
+from nanochat.conversation import Conversation
 from scripts.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
@@ -77,8 +82,8 @@ device_type = autodetect_device_type() if args.device_type == "" else args.devic
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
-synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
-get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+synchronize: Callable[[], None] = torch.cuda.synchronize if device_type == "cuda" else lambda: None
+get_max_memory: Callable[[], int] = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
     gpu_device_name = torch.cuda.get_device_name(0)
     gpu_peak_flops = get_peak_flops(gpu_device_name)
@@ -122,8 +127,9 @@ for name, fallback, source in [
 
 """[Codex] Fixed-size packed rows let repeated training steps reuse a compiled graph.
     Retain the original module for variable-length chat generation and serialization."""
-orig_model = model
-model = torch.compile(model, dynamic=False)
+orig_model: GPT = model
+# The compiled wrapper forwards GPT's attributes as well as its call signature.
+model = cast(GPT, torch.compile(model, dynamic=False))
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
 """[Codex] Count all positions for the compute budget, including user tokens and padding.
@@ -131,11 +137,11 @@ num_flops_per_token = model.estimate_flops()
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
 world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per iteration for all ranks
 assert args.total_batch_size % world_tokens_per_fwdbwd == 0, f"total_batch_size ({args.total_batch_size}) must be a multiple of {world_tokens_per_fwdbwd}."
-grad_accum_steps = args.total_batch_size // world_tokens_per_fwdbwd
+grad_accum_steps: int = args.total_batch_size // world_tokens_per_fwdbwd
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {args.total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
-token_bytes = get_token_bytes(device=device)
+token_bytes: torch.Tensor = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 # Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
@@ -162,7 +168,7 @@ if args.load_optimizer:
         print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
-scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
+scaler = torch.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
 if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 
@@ -179,9 +185,9 @@ train_tasks = [
     *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
     *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
 ]
-train_dataset = TaskMixture(train_tasks)
+train_dataset: TaskMixture[Conversation] = TaskMixture(train_tasks)
 print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
-val_dataset = TaskMixture([
+val_dataset: TaskMixture[Conversation] = TaskMixture([
     SmolTalk(split="test"), # 24K rows in test set
     MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
     GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
@@ -192,7 +198,10 @@ val_dataset = TaskMixture([
 last_step = False # we will toggle this to True when we reach the end of the training dataset
 approx_progress = 0.0 # will go from 0 to 1 over the course of the epoch
 current_epoch = 1 # track epoch for logging
-def sft_data_generator_bos_bestfit(split, buffer_size=100):
+def sft_data_generator_bos_bestfit(
+    split: Literal["train", "val"],
+    buffer_size: int = 100,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """
     BOS-aligned dataloader for SFT with bestfit-pad packing.
 
@@ -212,13 +221,13 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     # Conversation buffer: list of (token_ids, loss_mask) tuples
     """[Codex] Separate fetching from consumption. Prefetching an example puts it in the candidate
         pool, but the schedule should advance only once the packer actually chooses it."""
-    conv_buffer = []
+    conv_buffer: list[tuple[list[int], list[int]]] = []
     cursor = ddp_rank  # Each rank processes different conversations (for fetching)
     consumed = ddp_rank  # Track actual consumption separately from buffering
     epoch = 1
     it = 0  # iteration counter
 
-    def refill_buffer():
+    def refill_buffer() -> None:
         nonlocal cursor, epoch
         """[Codex] More candidates improve the chance of filling the remaining space.
             They also require extra tokenization, host memory and a longer search per placement."""
@@ -233,13 +242,13 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
                 # Note: last_step is now triggered based on consumption, not fetching
 
     while True:
-        rows = []
-        mask_rows = []
-        row_lengths = []  # Track actual content length (excluding padding) for each row
+        rows: list[list[int]] = []
+        mask_rows: list[list[int]] = []
+        row_lengths: list[int] = []  # Track actual content length (excluding padding) for each row
         for _ in range(args.device_batch_size):
-            row = []
-            mask_row = []
-            padded = False
+            row: list[int] = []
+            mask_row: list[int] = []
+            content_len = row_capacity
             while len(row) < row_capacity:
                 # Ensure buffer has conversations
                 while len(conv_buffer) < buffer_size:
@@ -273,14 +282,10 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
                     content_len = len(row)
                     row.extend([bos_token] * remaining)  # Pad with BOS tokens
                     mask_row.extend([0] * remaining)
-                    padded = True
                     break  # Row is now full (with padding)
 
             # Track content length: full row if no padding, otherwise the length before padding
-            if padded:
-                row_lengths.append(content_len)
-            else:
-                row_lengths.append(row_capacity)
+            row_lengths.append(content_len)
             rows.append(row[:row_capacity])
             mask_rows.append(mask_row[:row_capacity])
 
@@ -308,8 +313,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             have a one-position offset for next-token prediction."""
         use_cuda = device_type == "cuda"
         batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
-        inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
-        targets = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
+        inputs: torch.Tensor = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
+        targets: torch.Tensor = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
 
         # Apply the loss mask from render_conversation (mask=1 for assistant completions,
         # mask=0 for user prompts, BOS, special tokens, tool outputs). mask[1:] aligns
@@ -330,13 +335,18 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
         yield inputs, targets
 
 train_loader = sft_data_generator_bos_bestfit("train")
-build_val_loader = lambda: sft_data_generator_bos_bestfit("val")
+
+
+def build_val_loader() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    return sft_data_generator_bos_bestfit("val")
+
+
 progress = 0 # will go from 0 to 1 over the course of the epoch
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
 # Same shape as base_train but uses progress (0→1) instead of absolute step counts,
 # because SFT doesn't always know num_iterations in advance (dataset-driven stopping).
-def get_lr_multiplier(progress):
+def get_lr_multiplier(progress: float) -> float:
     """[Codex] Use progress through the packed data so the warmup and decay can run even when
         different conversation lengths make the number of optimizer steps uncertain."""
     if progress < args.warmup_ratio:
@@ -348,7 +358,7 @@ def get_lr_multiplier(progress):
         return (1 - decay) * 1.0 + decay * args.final_lr_frac
 
 # Momentum scheduler for Muon optimizer
-def get_muon_momentum(it):
+def get_muon_momentum(it: int) -> float:
     frac = min(it / 300, 1)
     momentum = (1 - frac) * 0.85 + frac * 0.95
     return momentum
@@ -356,6 +366,7 @@ def get_muon_momentum(it):
 # -----------------------------------------------------------------------------
 # Training loop
 x, y = next(train_loader) # prefetch the very first batch of data
+val_bpb: float | None = None
 min_val_bpb = float("inf")
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
@@ -403,7 +414,7 @@ while True:
             'ARC-Easy': 0.25, 'ARC-Challenge': 0.25, 'MMLU': 0.25,
             'GSM8K': 0.0, 'HumanEval': 0.0,
         }
-        task_results = {}
+        task_results: dict[str, float] = {}
         """[Codex] Limit generated examples separately. Grading a letter can take one prompt pass,
             while math and coding tasks can require hundreds of successive decode steps."""
         for task_name in all_tasks:
@@ -414,7 +425,7 @@ while True:
             task_results[task_name] = acc
             print0(f"  {task_name}: {100*acc:.2f}%")
         # Compute ChatCORE metrics (mean centered accuracy, ranges from 0=random to 1=perfect)
-        def centered_mean(tasks):
+        def centered_mean(tasks: Collection[str]) -> float:
             return sum((task_results[t] - baseline_accuracies[t]) / (1.0 - baseline_accuracies[t]) for t in tasks) / len(tasks)
         chatcore = centered_mean(all_tasks)
         chatcore_cat = centered_mean(categorical_tasks)
@@ -464,10 +475,11 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    train_loss: torch.Tensor | None = None
     for micro_step in range(grad_accum_steps):
         """[Codex] Each microbatch loss averages its supervised tokens. Dividing before backward
             gives microbatches equal influence even if their mask densities differ."""
-        loss = model(x, y)
+        loss: torch.Tensor = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
@@ -506,6 +518,7 @@ while True:
     step += 1
 
     # logging
+    assert train_loss is not None
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss.item() # EMA the training loss
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
     pct_done = 100 * progress

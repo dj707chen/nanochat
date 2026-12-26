@@ -5,16 +5,41 @@ https://arxiv.org/abs/2406.11794
 TODOs:
 - All tasks ~match except for squad. We get 31% reference is 37%. Figure out why.
 """
+from __future__ import annotations
+
 import random
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from jinja2 import Template
 import torch
 import torch.distributed as dist
+from torch import Tensor
+
+if TYPE_CHECKING:
+    from nanochat.gpt import GPT
+    from nanochat.tokenizer import RustBPETokenizer
+
+# JSON fields vary across multiple choice, schema and language modeling examples.
+Example = dict[str, Any]
+# Token sequences, inclusive answer starts and exclusive answer ends.
+TokenBatch = tuple[list[list[int]], list[int], list[int]]
+
+
+class TaskMeta(TypedDict):
+    task_type: Literal["multiple_choice", "schema", "language_modeling"]
+    dataset_uri: str
+    num_fewshot: int
+    continuation_delimiter: str
+
 
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
 
-def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
+def render_prompts_mc(
+    item: Example,
+    continuation_delimiter: str,
+    fewshot_examples: list[Example] | None = None,
+) -> list[str]:
     """Render complete prompts for a multiple choice question"""
     """[Codex] Repeat the same demonstrations and question for each possible answer.
         Each rendered sequence is a candidate for parallel scoring in a single forward pass."""
@@ -35,7 +60,11 @@ def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
     return prompts
 
 
-def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
+def render_prompts_schema(
+    item: Example,
+    continuation_delimiter: str,
+    fewshot_examples: list[Example] | None = None,
+) -> list[str]:
     """Render complete prompts for a schema question"""
     """[Codex] Here the context varies and the answer stays fixed.
         Scoring only the common ending asks which context makes that continuation most likely."""
@@ -57,7 +86,11 @@ def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
     return prompts
 
 
-def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
+def render_prompts_lm(
+    item: Example,
+    continuation_delimiter: str,
+    fewshot_examples: list[Example] | None = None,
+) -> list[str]:
     """
     Render complete prompt for a language modeling task.
     Notice that we manually trim the context in the template,
@@ -89,7 +122,7 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     return [prompt_without, prompt_with]
 
 
-def find_common_length(token_sequences, direction='left'):
+def find_common_length(token_sequences: list[list[int]], direction: Literal["left", "right"] = 'left') -> int:
     """
     Find the length of the common prefix or suffix across token sequences
     - direction: 'left' for prefix, 'right' for suffix
@@ -109,19 +142,19 @@ def find_common_length(token_sequences, direction='left'):
     return min_len
 
 
-def stack_sequences(tokens, pad_token_id):
+def stack_sequences(tokens: list[list[int]], pad_token_id: int) -> Tensor:
     """Stack up a list of token sequences, pad to longest on the right"""
     """[Codex] Pad to the longest candidate in this question.
         Short rows incur extra compute, but one dense batch can score all choices in parallel.
         The scoring slices exclude the padding."""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
-    input_ids = torch.full((bsz, seq_len), pad_token_id, dtype=torch.long)
+    input_ids: Tensor = torch.full((bsz, seq_len), pad_token_id, dtype=torch.long)
     for i, x in enumerate(tokens):
         input_ids[i, :len(x)] = torch.tensor(x, dtype=torch.long)
     return input_ids
 
 
-def batch_sequences_mc(tokenizer, prompts):
+def batch_sequences_mc(tokenizer: RustBPETokenizer, prompts: list[str]) -> TokenBatch:
     # In multiple choice, contexts are the same but the continuation is different (common prefix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     # figure out the start and end of each continuation
@@ -133,7 +166,7 @@ def batch_sequences_mc(tokenizer, prompts):
     return tokens, start_indices, end_indices
 
 
-def batch_sequences_schema(tokenizer, prompts):
+def batch_sequences_schema(tokenizer: RustBPETokenizer, prompts: list[str]) -> TokenBatch:
     # In schema tasks, contexts vary but continuation is the same (common suffix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     # figure out the start and end of each context
@@ -145,7 +178,7 @@ def batch_sequences_schema(tokenizer, prompts):
     return tokens, start_indices, end_indices
 
 
-def batch_sequences_lm(tokenizer, prompts):
+def batch_sequences_lm(tokenizer: RustBPETokenizer, prompts: list[str]) -> TokenBatch:
     # In LM tasks, we have two prompts: without and with continuation
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     tokens_without, tokens_with = tokens
@@ -159,7 +192,7 @@ def batch_sequences_lm(tokenizer, prompts):
 
 
 @torch.no_grad()
-def forward_model(model, input_ids):
+def forward_model(model: GPT, input_ids: Tensor) -> tuple[Tensor, Tensor]:
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
@@ -167,7 +200,7 @@ def forward_model(model, input_ids):
     """[Codex] Use the correct prefix at every position to score all next tokens together.
         No sampling loop or KV cache is necessary when the reference completion is known."""
     batch_size, seq_len = input_ids.size()
-    outputs = model(input_ids)
+    outputs: Tensor = model(input_ids)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
     """[Codex] roll pairs logit t with token t+1. The last slot wraps to the first token, so
         invalidate that artificial pair below before computing any scores."""
@@ -186,7 +219,14 @@ def forward_model(model, input_ids):
 
 
 @torch.no_grad()
-def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+def evaluate_example(
+    idx: int,
+    model: GPT,
+    tokenizer: RustBPETokenizer,
+    data: list[Example],
+    device: torch.device,
+    task_meta: TaskMeta,
+) -> bool:
     """Evaluate a single example, return True if correct, False otherwise"""
     item = data[idx]
     task_type = task_meta['task_type']
@@ -194,7 +234,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     continuation_delimiter = task_meta['continuation_delimiter']
 
     # Sample few-shot examples (excluding current item)
-    fewshot_examples = []
+    fewshot_examples: list[Example] = []
     if num_fewshot > 0:
         """[Codex] A seed tied to the example index makes demonstrations independent of worker
             count. More demonstrations increase prompt length and therefore attention work."""
@@ -218,9 +258,11 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 
     # Some models can't forward sequences beyond a certain length (e.g. GPT-2)
     # In these cases, we have to truncate sequences to max length and adjust the indices
-    if hasattr(model, 'max_seq_len') and model.max_seq_len is not None:
-        max_tokens = model.max_seq_len
-        new_tokens, new_start_idxs, new_end_idxs = [], [], []
+    max_tokens: int | None = getattr(model, 'max_seq_len', None)
+    if max_tokens is not None:
+        new_tokens: list[list[int]] = []
+        new_start_idxs: list[int] = []
+        new_end_idxs: list[int] = []
         """[Codex] Keep the most recent tokens when the model advertises a length limit.
             Subtract exactly the removed prefix length from both boundaries to keep the scored
             span aligned."""
@@ -256,7 +298,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
             Requiring every token to match gives a single exact-match result for this example."""
         predicted_tokens = predictions[0, si-1:ei-1]
         actual_tokens = input_ids[0, si:ei]
-        is_correct = torch.all(predicted_tokens == actual_tokens).item()
+        is_correct = bool(torch.all(predicted_tokens == actual_tokens).item())
     elif task_type in ['multiple_choice', 'schema']:
         # For MC/schema: find the option with lowest average loss
         """[Codex] Compare mean loss per answer token.
@@ -272,7 +314,13 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     return is_correct
 
 
-def evaluate_task(model, tokenizer, data, device, task_meta):
+def evaluate_task(
+    model: GPT,
+    tokenizer: RustBPETokenizer,
+    data: list[Example],
+    device: torch.device,
+    task_meta: TaskMeta,
+) -> float:
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.

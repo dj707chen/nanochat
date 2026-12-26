@@ -13,14 +13,18 @@ Usage (drop-in replacement for FA3):
     # Inference (with KV cache)
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
 """
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Literal, cast
+
 import torch
+from torch import Tensor
 import torch.nn.functional as F
 
 
 # =============================================================================
 # Detection: Try to load FA3 on CUDA GPUs
 # =============================================================================
-def _load_flash_attention_3():
+def _load_flash_attention_3() -> ModuleType | None:
     """Try to load Flash Attention 3."""
     """[Codex] A CPU or Apple GPU can enter the standard PyTorch path immediately, avoiding a kernel
         download or initialization of CUDA-specific code."""
@@ -52,12 +56,12 @@ _fa3 = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
 
 # Override for testing: set to 'fa3', 'sdpa', or None (auto)
-_override_impl = None
+_override_impl: Literal["fa3", "sdpa"] | None = None
 
 
 """[Codex] Resolve the backend once outside the per-layer forward path. Both hardware support and
     activation precision matter. Tests can force either route for numerical comparisons."""
-def _resolve_use_fa3():
+def _resolve_use_fa3() -> bool:
     """Decide once whether to use FA3, based on availability, override, and dtype."""
     if _override_impl == 'fa3':
         assert HAS_FA3, "Cannot override to FA3: not available on this hardware"
@@ -78,7 +82,7 @@ USE_FA3 = _resolve_use_fa3()
 # =============================================================================
 # SDPA helpers
 # =============================================================================
-def _sdpa_attention(q, k, v, window_size, enable_gqa):
+def _sdpa_attention(q: Tensor, k: Tensor, v: Tensor, window_size: tuple[int, int], enable_gqa: bool) -> Tensor:
     """
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
@@ -111,7 +115,7 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
     # For chunk inference (Tq != Tk), is_causal is not aligned to cache position => build an explicit bool mask
     row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
     col_idx = torch.arange(Tk, device=device).unsqueeze(0)
-    mask = col_idx <= row_idx
+    mask: Tensor = col_idx <= row_idx
 
     """[Codex] Boolean True means "allowed" in PyTorch SDPA.
         Intersect the causal mask with the left boundary. The dense mask still needs Tq*Tk
@@ -124,7 +128,13 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
-def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+def flash_attn_func(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+) -> Tensor:
     """
     Flash Attention for training (no KV cache).
 
@@ -137,6 +147,7 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
         Output tensor of shape (B, T, H, D)
     """
     if USE_FA3:
+        assert _fa3 is not None
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
     """[Codex] PyTorch treats the final two axes as matrices. The transposes create views, putting
@@ -151,8 +162,16 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     return y.transpose(1, 2)  # back to (B, T, H, D)
 
 
-def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
-                            causal=False, window_size=(-1, -1)):
+def flash_attn_with_kvcache(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    k: Tensor | None = None,
+    v: Tensor | None = None,
+    cache_seqlens: Tensor | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+) -> Tensor:
     """
     Flash Attention with KV cache for inference.
 
@@ -170,6 +189,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
         Output tensor of shape (B, T_new, H, D)
     """
     if USE_FA3:
+        assert _fa3 is not None
         return _fa3.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
             causal=causal, window_size=window_size
@@ -178,7 +198,8 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     """[Codex] All examples advance together, so one cursor determines every slice.
         Reading this scalar in Python can force a device synchronization at each layer."""
     B, T_new, H, D = q.shape
-    pos = cache_seqlens[0].item()  # assume uniform position across batch
+    assert cache_seqlens is not None
+    pos = int(cache_seqlens[0].item())  # assume uniform position across batch
 
     """[Codex] Append in place into reserved storage.
         This avoids allocating and copying the full growing prefix at each step. The caller must
@@ -207,8 +228,15 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
 # =============================================================================
 # Export: flash_attn module interface (drop-in replacement for FA3)
 # =============================================================================
-from types import SimpleNamespace
-flash_attn = SimpleNamespace(
+if TYPE_CHECKING:
+    # Keep both function signatures when accessing them via the namespace.
+    class _FlashAttention:
+        def __init__(self) -> None:
+            self.flash_attn_func = flash_attn_func
+            self.flash_attn_with_kvcache = flash_attn_with_kvcache
+
+
+flash_attn = cast("_FlashAttention", SimpleNamespace(
     flash_attn_func=flash_attn_func,
     flash_attn_with_kvcache=flash_attn_with_kvcache,
-)
+))
