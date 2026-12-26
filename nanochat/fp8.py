@@ -77,8 +77,12 @@ of 16-bit (bf16), and 8-bit operands also halve memory traffic. The catch: FP8 h
 very few mantissa bits, so each tensor must first be *scaled* into that range ("quantization"), and the
 result scaled back afterwards. Everything in this file is machinery for doing that around each Linear.
 """
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
+from torch import Tensor
+from torch.autograd.function import FunctionCtx
 
 # [AI] COMPUTE_DTYPE: the activation/compute dtype used by the model (typically bf16), see nanochat/common.py.
 from nanochat.common import COMPUTE_DTYPE
@@ -89,7 +93,7 @@ EPS = 1e-12
 
 # [AI] no_grad: quantization is a helper inside a hand-written autograd Function, so autograd must not track it.
 @torch.no_grad()
-def _to_fp8(x, fp8_dtype):
+def _to_fp8(x: Tensor, fp8_dtype: torch.dtype) -> tuple[Tensor, Tensor]:
     """Dynamically quantize a tensor to FP8 using tensorwise scaling.
 
     "Tensorwise" means one scalar scale for the entire tensor (as opposed to
@@ -129,7 +133,7 @@ def _to_fp8(x, fp8_dtype):
     return x_fp8, inv_scale
 
 
-def _to_col_major(x):
+def _to_col_major(x: Tensor) -> Tensor:
     """Rearrange a 2D tensor's memory to column-major layout.
 
     torch._scaled_mm requires its second operand in column-major layout.
@@ -160,7 +164,7 @@ class _Float8Matmul(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input_2d, weight):
+    def forward(ctx: FunctionCtx, input_2d: Tensor, weight: Tensor) -> Tensor:
         # [AI] input_2d: [B, K] activations (B = batch*sequence tokens, K = in_features); weight: [N, K] (N = out).
         # Quantize both operands to e4m3 (higher precision format)
         input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
@@ -193,7 +197,7 @@ class _Float8Matmul(torch.autograd.Function):
         return output
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx: FunctionCtx, grad_output: Tensor) -> tuple[Tensor, Tensor]:
         """
         [AI] grad_output: [B, N], the gradient of the loss w.r.t. the layer output (dL/dY).
         Backprop through Y = X @ W^T needs two matmuls: dL/dX = dL/dY @ W and dL/dW = dL/dY^T @ X.
@@ -252,7 +256,7 @@ class Float8Linear(nn.Linear):
     Only the matmul is performed in FP8 via the _Float8Matmul autograd function.
     """
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
         # reduced precision input, and we no longer rely on autocast to do this.
         input = input.to(COMPUTE_DTYPE)
@@ -263,7 +267,7 @@ class Float8Linear(nn.Linear):
         """
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
-        output = _Float8Matmul.apply(input_2d, self.weight)
+        output: Tensor = _Float8Matmul.apply(input_2d, self.weight)
         # [AI] Restore (batch, seq, ..., N).
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         # [AI] Bias is added outside the FP8 matmul, in higher precision.
@@ -272,7 +276,7 @@ class Float8Linear(nn.Linear):
         return output
 
     @classmethod
-    def from_float(cls, mod):
+    def from_float(cls, mod: nn.Linear) -> "Float8Linear":
         """Create Float8Linear from nn.Linear, sharing the same weight and bias.
 
         Uses meta device to avoid allocating a temporary weight tensor — we
@@ -294,7 +298,7 @@ class Float8LinearConfig:
     """Minimal config matching torchao's API. Only tensorwise recipe is supported."""
 
     @staticmethod
-    def from_recipe_name(recipe_name):
+    def from_recipe_name(recipe_name: str) -> "Float8LinearConfig":
         """
         [AI] "Recipe" = torchao's name for a scaling strategy: tensorwise (one scale per tensor, used here),
         rowwise (one scale per row, more accurate but slower), etc.
@@ -307,7 +311,12 @@ class Float8LinearConfig:
         return Float8LinearConfig()
 
 
-def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
+def convert_to_float8_training(
+    module: nn.Module,
+    *,
+    config: Float8LinearConfig | None = None,
+    module_filter_fn: Callable[[nn.Module, str], bool] | None = None,
+) -> nn.Module:
     """Replace nn.Linear layers with Float8Linear throughout a module.
 
     Walks the module tree in post-order (children before parents) and swaps
@@ -325,7 +334,7 @@ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
     [AI] Recursive helper; `fqn` is the fully-qualified name (e.g. "transformer.h.0.attn.c_q") passed to the
     user's filter so it can select layers by name or by shape.
     """
-    def _convert(mod, prefix=""):
+    def _convert(mod: nn.Module, prefix: str = "") -> None:
         for name, child in mod.named_children():
             fqn = f"{prefix}.{name}" if prefix else name
             _convert(child, fqn)

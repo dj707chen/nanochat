@@ -382,7 +382,7 @@ class MuonAdamW(torch.optim.Optimizer):
             - For AdamW groups: 'lr', 'betas', 'eps', 'weight_decay'
             - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
     """
-    def __init__(self, param_groups: list[dict]):
+    def __init__(self, param_groups: list[dict]) -> None:
         # [AI] defaults={} because every group carries its own hyperparameters (incl. 'kind').
         super().__init__(param_groups, defaults={})
         # 0-D CPU tensors to avoid torch.compile recompilation when values change
@@ -409,7 +409,7 @@ class MuonAdamW(torch.optim.Optimizer):
         [AI] Phase-1 helper: average gradients across ranks. ReduceOp.AVG = sum over ranks divided by world_size,
         which is the usual data-parallel gradient averaging (each rank saw different training data).
         """
-        param_infos = {}
+        param_infos: dict[Tensor, dict] = {}
         for p in group['params']:
             grad = p.grad
             if world_size == 1:
@@ -564,7 +564,7 @@ class MuonAdamW(torch.optim.Optimizer):
             state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
-        stacked_owned = None
+        stacked_owned: Tensor | None = None
         if num_owned > 0:
             owned_params = [params[start_idx + i] for i in range(num_owned)]
             stacked_owned = torch.stack(owned_params)
@@ -630,7 +630,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
     # [AI] torch.no_grad: optimizer updates must not be recorded by autograd (no graph, less memory).
     @torch.no_grad()
-    def step(self):
+    def step(self) -> None:
         # On a single rank (no multi-rank process group), all communication is skipped
         if dist.is_available() and dist.is_initialized():
             rank = dist.get_rank()

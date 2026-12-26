@@ -44,6 +44,7 @@ import json
 import time
 import math
 import argparse
+from collections.abc import Iterator
 from dataclasses import asdict
 from contextlib import contextmanager
 
@@ -269,7 +270,7 @@ Example: depth=20 -> 1280 dim, 10 heads of size 128. n_kv_head = n_head means pl
 (every query head has its own key/value head; no grouped-query attention).
 It is also called later with depth=12 to get the reference model for scaling-law extrapolation.
 """
-def build_model_meta(depth):
+def build_model_meta(depth: int) -> GPT:
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
     # Model dim is nudged up to nearest multiple of head_dim for clean division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
@@ -294,7 +295,7 @@ def build_model_meta(depth):
 [AI] Model construction in 3 steps (so that weights are created directly on the GPU, never in CPU RAM):
   1) build on the meta device, 2) allocate empty storage on the target device, 3) run the real init code.
 """
-model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
+model: GPT = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
 model_config = model.config
 model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
@@ -368,7 +369,7 @@ tensor, so no weights are copied and the swap is cheap. This is a context manage
 disable_fp8(model): ...`.
 """
 @contextmanager
-def disable_fp8(model):
+def disable_fp8(model: torch.nn.Module) -> Iterator[None]:
     """Temporarily swap Float8Linear modules with nn.Linear for BF16 evaluation.
 
     CastConfig is a frozen dataclass, so we can't mutate scaling_type. Instead,
@@ -429,7 +430,10 @@ orig_model = model # original, uncompiled model, for saving raw model state_dict
 [AI] dynamic=False: compile specifically for the one fixed input shape (device_batch_size, max_seq_len), which
 lets the compiler specialize more aggressively. Every training batch has exactly this shape.
 """
-model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+# [AI] torch.compile returns a wrapper that passes attribute and method access through to the GPT inside it, so
+# [AI] `model` keeps the GPT annotation it got when it was created. `type: ignore` is there because the declared
+# [AI] return type of torch.compile is just "a callable".
+model = torch.compile(model, dynamic=False) # type: ignore[assignment] # the inputs to model will never change shape so dynamic=False is safe
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -459,7 +463,7 @@ print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 [AI] N here counts only the Transformer-block matrices plus the output layer (lm_head); embeddings are excluded
 because the lookup tables give a cleaner power law (empirical finding recorded in dev/LOG.md).
 """
-def get_scaling_params(m):
+def get_scaling_params(m: GPT) -> int:
     # As for which params to use exactly, transformer matrices + lm_head gives cleanest scaling laws (see dev/LOG.md Jan 27, 2026)
     params_counts = m.num_scaling_params()
     scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
@@ -618,7 +622,7 @@ initial LR at step `it`.
   - warmdown: over the last warmdown_ratio of steps the LR falls linearly to final_lr_frac. Annealing the
               LR at the end typically lowers the final loss.
 """
-def get_lr_multiplier(it):
+def get_lr_multiplier(it: int) -> float:
     warmup_iters = args.warmup_steps
     warmdown_iters = round(args.warmdown_ratio * num_iterations)
     if it < warmup_iters:
@@ -641,7 +645,7 @@ gradients; higher = smoother/slower-reacting):
   steps 0..400: ramps linearly 0.85 -> 0.97, then 0.97 until the warmdown phase starts,
   warmdown: falls linearly 0.97 -> 0.90, so the optimizer reacts faster as the LR is annealed.
 """
-def get_muon_momentum(it):
+def get_muon_momentum(it: int) -> float:
     warmdown_iters = round(args.warmdown_ratio * num_iterations)
     warmdown_start = num_iterations - warmdown_iters
     if it < 400:
@@ -658,7 +662,7 @@ def get_muon_momentum(it):
 [AI] Cosine schedule: starts at weight_decay_scaled (cos(0) = 1) and decays smoothly to 0 at the final step
 (0.5 * (1 + cos(pi * it / N)) goes 1 -> 0).
 """
-def get_weight_decay(it):
+def get_weight_decay(it: int) -> float:
     return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
 
 # -----------------------------------------------------------------------------

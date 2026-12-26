@@ -10,12 +10,13 @@ We use the "smol" version, which is more appropriate for smaller models.
 the model how to behave as a conversational assistant. It has no correct answer to grade, so this Task
 only implements data access (no evaluate / eval_type): it is meant for training, not for scoring.
 """
+from typing import Any
 from tasks.common import Task, load_hub_dataset
 
 class SmolTalk(Task):
     """ smol-smoltalk dataset. train is 460K rows, test is 24K rows. """
 
-    def __init__(self, split, **kwargs):
+    def __init__(self, split: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         assert split in ["train", "test"], "SmolTalk split must be train|test"
         # [AI] Shuffle with a fixed seed so training sees a deterministic but non-sequential order.
@@ -23,10 +24,10 @@ class SmolTalk(Task):
         # [AI] Cache the number of rows for num_examples().
         self.length = len(self.ds)
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.length
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         """
         [AI] Each row already has the conversation format we need: row["messages"] = list of {"role",
         "content"} dicts.

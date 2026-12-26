@@ -5,7 +5,14 @@ BPE Tokenizer in the style of GPT-4: train with rustbpe, inference with tiktoken
 
 import os
 import copy
+from collections.abc import Iterable
 from functools import lru_cache
+from typing import TYPE_CHECKING, Any, overload
+
+# [AI] Needed only for the annotations of get_token_bytes. TYPE_CHECKING is False when the code runs, so importing
+# [AI] this module still doesn't load torch.
+if TYPE_CHECKING:
+    import torch
 
 """
 [AI] CONCEPT (special tokens): extra vocabulary entries that never come from BPE merges. They are matched by exact
@@ -65,13 +72,13 @@ Two libraries split the work: `rustbpe` is a fast TRAINER (learns the merges fro
 class RustBPETokenizer:
     """Light wrapper around tiktoken (for efficient inference) but train with rustbpe"""
 
-    def __init__(self, enc, bos_token):
+    def __init__(self, enc: tiktoken.Encoding, bos_token: str) -> None:
         self.enc = enc
         # [AI] cache the BOS id (a plain int) once; it's used constantly to delimit documents
         self.bos_token_id = self.encode_special(bos_token)
 
     @classmethod
-    def train_from_iterator(cls, text_iterator, vocab_size):
+    def train_from_iterator(cls, text_iterator: Iterable[str], vocab_size: int) -> "RustBPETokenizer":
         # 1) train using rustbpe
         tokenizer = rustbpe.Tokenizer()
         # the special tokens are inserted later in __init__, we don't train them here
@@ -107,7 +114,7 @@ class RustBPETokenizer:
     (Only unpickle files you trust: pickle can execute arbitrary code on load.)
     """
     @classmethod
-    def from_directory(cls, tokenizer_dir):
+    def from_directory(cls, tokenizer_dir: str) -> "RustBPETokenizer":
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
         with open(pickle_path, "rb") as f:
             enc = pickle.load(f)
@@ -118,7 +125,7 @@ class RustBPETokenizer:
     of our own trained one; handy for comparisons/baselines.
     """
     @classmethod
-    def from_pretrained(cls, tiktoken_name):
+    def from_pretrained(cls, tiktoken_name: str) -> "RustBPETokenizer":
         # https://github.com/openai/tiktoken/blob/eedc8563/tiktoken_ext/openai_public.py
         enc = tiktoken.get_encoding(tiktoken_name)
         # tiktoken calls the special document delimiter token "<|endoftext|>"
@@ -127,17 +134,17 @@ class RustBPETokenizer:
         # so in nanoChat we always use "<|bos|>" short for "beginning of sequence", but historically it is often called "<|endoftext|>".
         return cls(enc, "<|endoftext|>")
 
-    def get_vocab_size(self):
+    def get_vocab_size(self) -> int:
         """
         [AI] total number of ids = BPE tokens + special tokens (the model's embedding table / output layer size
         is derived from this)
         """
         return self.enc.n_vocab
 
-    def get_special_tokens(self):
+    def get_special_tokens(self) -> set[str]:
         return self.enc.special_tokens_set
 
-    def id_to_token(self, id):
+    def id_to_token(self, id: int) -> str:
         return self.enc.decode([id])
 
     """
@@ -146,10 +153,10 @@ class RustBPETokenizer:
     (Caveat: caching a method keys on `self` too, which also keeps the instance alive.)
     """
     @lru_cache(maxsize=32)
-    def encode_special(self, text):
+    def encode_special(self, text: str) -> int:
         return self.enc.encode_single_token(text)
 
-    def get_bos_token_id(self):
+    def get_bos_token_id(self) -> int:
         return self.bos_token_id
 
     """
@@ -157,7 +164,19 @@ class RustBPETokenizer:
     encoded in parallel with `num_threads` threads in tiktoken, which is much faster for big datasets).
     `prepend` / `append` take a special-token string or an int id (e.g. BOS at the start of every document).
     """
-    def encode(self, text, prepend=None, append=None, num_threads=8):
+    # [AI] The two @overload stubs have no body and never run. They tell the editor which return type goes with which
+    # [AI] input type (str -> list[int], list[str] -> list[list[int]]); the real method follows them.
+    @overload
+    def encode(self, text: str, prepend: str | int | None = None, append: str | int | None = None, num_threads: int = 8) -> list[int]: ...
+    @overload
+    def encode(self, text: list[str], prepend: str | int | None = None, append: str | int | None = None, num_threads: int = 8) -> list[list[int]]: ...
+    def encode(
+        self,
+        text: str | list[str],
+        prepend: str | int | None = None,
+        append: str | int | None = None,
+        num_threads: int = 8,
+    ) -> list[int] | list[list[int]]:
         # text can be either a string or a list of strings
 
         # [AI] resolve prepend/append to int ids once, up front
@@ -190,10 +209,14 @@ class RustBPETokenizer:
         return ids
 
     # [AI] lets you write tokenizer("text") as shorthand for tokenizer.encode("text")
-    def __call__(self, *args, **kwargs):
+    @overload
+    def __call__(self, text: str, *args: Any, **kwargs: Any) -> list[int]: ...
+    @overload
+    def __call__(self, text: list[str], *args: Any, **kwargs: Any) -> list[list[int]]: ...
+    def __call__(self, *args: Any, **kwargs: Any) -> list[int] | list[list[int]]:
         return self.encode(*args, **kwargs)
 
-    def decode(self, ids):
+    def decode(self, ids: list[int]) -> str:
         """
         [AI] ids -> text. Token boundaries can split a multi-byte UTF-8 character, so decoding a partial stream
         may produce replacement characters until the full character's bytes are available.
@@ -201,10 +224,10 @@ class RustBPETokenizer:
         return self.enc.decode(ids)
 
     # [AI] Raw bytes of one token (no UTF-8 decoding); useful e.g. for computing each token's byte length.
-    def decode_single_token_bytes(self, token_id):
+    def decode_single_token_bytes(self, token_id: int) -> bytes:
         return self.enc.decode_single_token_bytes(token_id)
 
-    def save(self, tokenizer_dir):
+    def save(self, tokenizer_dir: str) -> None:
         # save the encoding object to disk
         os.makedirs(tokenizer_dir, exist_ok=True)
         pickle_path = os.path.join(tokenizer_dir, "tokenizer.pkl")
@@ -222,7 +245,7 @@ class RustBPETokenizer:
     user text, system text, and tool outputs (which come from Python at inference time, not the model) get 0.
     The model still reads the 0-masked tokens as context; they just don't contribute to the loss.
     """
-    def render_conversation(self, conversation, max_tokens=2048):
+    def render_conversation(self, conversation: dict[str, Any], max_tokens: int = 2048) -> tuple[list[int], list[int]]:
         """
         Tokenize a single Chat conversation (which we call a "doc" or "document" here).
         Returns:
@@ -232,7 +255,7 @@ class RustBPETokenizer:
         # ids, masks that we will return and a helper function to help build them up.
         ids, mask = [], []
         # [AI] append one id (or a list of ids) and the same mask value for each of them, keeping ids/mask aligned
-        def add_tokens(token_ids, mask_val):
+        def add_tokens(token_ids: int | list[int], mask_val: int) -> None:
             if isinstance(token_ids, int):
                 token_ids = [token_ids]
             ids.extend(token_ids)
@@ -317,7 +340,7 @@ class RustBPETokenizer:
         mask = mask[:max_tokens]
         return ids, mask
 
-    def visualize_tokenization(self, ids, mask, with_token_id=False):
+    def visualize_tokenization(self, ids: list[int], mask: list[int], with_token_id: bool = False) -> str:
         """Small helper function useful in debugging: visualize the tokenization of render_conversation"""
         # [AI] ANSI terminal escape codes for coloring text: green = supervised (mask 1), red = not supervised (mask 0)
         RED = '\033[91m'
@@ -333,7 +356,7 @@ class RustBPETokenizer:
                 tokens.append(f"{GRAY}({token_id}){RESET}")
         return '|'.join(tokens)
 
-    def render_for_completion(self, conversation):
+    def render_for_completion(self, conversation: dict[str, Any]) -> list[int]:
         """
         Used during Reinforcement Learning. In that setting, we want to
         render the conversation priming the Assistant for a completion.
@@ -364,7 +387,7 @@ class RustBPETokenizer:
 [AI] Load the tokenizer that tok_train.py saved under <base_dir>/tokenizer (imports are done lazily inside the
 function, so importing this module stays light).
 """
-def get_tokenizer():
+def get_tokenizer() -> RustBPETokenizer:
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()
     tokenizer_dir = os.path.join(base_dir, "tokenizer")
@@ -375,7 +398,7 @@ def get_tokenizer():
 used to compute a tokenizer-independent metric, bits-per-byte, so models with different vocabularies can be
 compared fairly (loss per token isn't comparable across tokenizers, loss per byte is).
 """
-def get_token_bytes(device="cpu"):
+def get_token_bytes(device: "str | torch.device" = "cpu") -> "torch.Tensor":
     import torch
     from nanochat.common import get_base_dir
     base_dir = get_base_dir()

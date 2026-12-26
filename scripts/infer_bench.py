@@ -52,11 +52,14 @@ Examples:
 import argparse
 import json
 import time
+from typing import Any
 import torch
 
 from nanochat.common import compute_init, compute_cleanup, autodetect_device_type, get_peak_bandwidth, get_peak_flops
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
+from nanochat.gpt import GPT
+from nanochat.tokenizer import RustBPETokenizer
 
 # -----------------------------------------------------------------------------
 # Measurement
@@ -67,7 +70,7 @@ from nanochat.engine import Engine
 [AI] In decode, every step reads (roughly) all parameters once, so the size of the weights in bytes sets the
 bandwidth-bound floor on step time. element_size() is bytes per element (e.g. 2 for bf16, 4 for fp32).
 """
-def weight_bytes(model):
+def weight_bytes(model: GPT) -> int:
     """Bytes of parameters as stored (each decode step reads all of them)."""
     return sum(p.numel() * p.element_size() for p in model.parameters())
 
@@ -78,7 +81,7 @@ Timing correctness: CUDA kernels are launched asynchronously, so the CPU returns
 finished. We therefore call torch.cuda.synchronize() before starting a stopwatch and before reading it;
 without it we would only measure kernel *launch* time, not execution time.
 """
-def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature):
+def bench_generate(engine: Engine, prompt_tokens: list[int], batch_size: int, decode_tokens: int, temperature: float) -> dict[str, Any]:
     """Run one timed generation. Returns dict of measurements."""
     device = engine.model.get_device()
     """
@@ -135,7 +138,7 @@ def bench_generate(engine, prompt_tokens, batch_size, decode_tokens, temperature
 [AI] Builds a prompt of an exact token length. Exact length matters: prefill cost and the KV-cache size that
 decode reads both scale with prompt length, so runs must be comparable.
 """
-def build_prompt(tokenizer, num_tokens):
+def build_prompt(tokenizer: RustBPETokenizer, num_tokens: int) -> list[int]:
     """A natural-language prompt of exactly num_tokens tokens (random ids would
     do for speed, but a real prompt keeps argmax decoding from degenerating)."""
     # [AI] A fixed English paragraph; it is repeated below to get enough tokens.
@@ -159,7 +162,7 @@ def build_prompt(tokenizer, num_tokens):
 the decode batch size, measuring TTFT / TPOT / throughput / MBU / MFU / VRAM -> print a table and a final
 JSON line.
 """
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Inference benchmark")
     parser.add_argument("-i", "--source", type=str, default="base", help="Checkpoint source: base|mid|sft")
     parser.add_argument("-g", "--model-tag", type=str, default=None, help="Model tag to load")
@@ -246,7 +249,7 @@ def main():
     [AI] Count parameters per dtype (a model can mix e.g. bf16 and fp32 tensors); this explains the weight
     size.
     """
-    dtype_counts = {}
+    dtype_counts: dict[str, int] = {}
     for p in model.parameters():
         dtype_name = str(p.dtype).replace("torch.", "")
         dtype_counts[dtype_name] = dtype_counts.get(dtype_name, 0) + p.numel()

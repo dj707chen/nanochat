@@ -23,11 +23,15 @@ import argparse
 from functools import partial
 import torch
 import torch.distributed as dist
+from torch import Tensor
 
 from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
+from nanochat.gpt import GPT
+from nanochat.tokenizer import RustBPETokenizer
 
+from tasks.common import Task
 from tasks.humaneval import HumanEval
 from tasks.mmlu import MMLU
 from tasks.arc import ARC
@@ -42,7 +46,17 @@ own evaluator, and count the problem as solved if ANY sample passes (this is the
 k=num_samples; with the default k=1 it is plain accuracy). Problems are strided across GPU ranks (rank r
 does r, r+W, r+2W, ...).
 """
-def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=None):
+def run_generative_eval(
+    task_object: Task,
+    tokenizer: RustBPETokenizer,
+    model: GPT,
+    engine: Engine,
+    num_samples: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int,
+    max_problems: int | None = None,
+) -> float:
 
     # [AI] Read distributed info from the environment (ddp is False for a normal single-process run).
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
@@ -141,7 +155,13 @@ just the allowed letters (e.g. A/B/C/D). The letter with the highest logit is th
 independent problems can be batched, we process batch_size problems per forward pass, which is much faster
 than the generative loop.
 """
-def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems=None):
+def run_categorical_eval(
+    task_object: Task,
+    tokenizer: RustBPETokenizer,
+    model: GPT,
+    batch_size: int,
+    max_problems: int | None = None,
+) -> float:
 
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
     device = model.get_device()
@@ -166,7 +186,7 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
     [AI] Maps a letter string -> its token id. The answer letter must be exactly one token, and tokenizing the
     same few letters over and over would be wasted work.
     """
-    letter_to_id_cache = {} # many letters will repeat often, let's save the tokenizer some work
+    letter_to_id_cache: dict[str, int] = {} # many letters will repeat often, let's save the tokenizer some work
     num_passed, total = 0, 0
     """
     [AI] Same striding as before, but over batches instead of single problems. i0:i1 is this batch's slice of
@@ -209,7 +229,7 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
             size. We only need one position per row, so most of this tensor is unused work/memory (a
             possible optimization, not done here).
             """
-            logits = model(prompt_ids) # (B, T, V)
+            logits: Tensor = model(prompt_ids) # (B, T, V)
 
         # Focus on the available answer on just the letters corresponding to choices
         # Note that this helps the evaluation a lot because it specifically narrows the focus to only the available letters
@@ -275,9 +295,9 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 used for categorical tasks, while num_samples / max_new_tokens / temperature / top_k only affect
 generative tasks.
 """
-def run_chat_eval(task_name, model, tokenizer, engine,
-                   batch_size=1, num_samples=1, max_new_tokens=512, temperature=0.0, top_k=50,
-                   max_problems=None):
+def run_chat_eval(task_name: str, model: GPT, tokenizer: RustBPETokenizer, engine: Engine,
+                   batch_size: int = 1, num_samples: int = 1, max_new_tokens: int = 512, temperature: float = 0.0, top_k: int = 50,
+                   max_problems: int | None = None) -> float:
     # Create the evaluation object
     """
     [AI] Name -> factory. functools.partial pre-binds the constructor arguments (dataset subset and split)

@@ -29,9 +29,12 @@ first used, which is why it sits between the imports (before torch touches the G
 """
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
+from collections.abc import Collection, Iterator
 import wandb
 import torch
+from torch import Tensor
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+from nanochat.gpt import GPT
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
 from nanochat.loss_eval import evaluate_bpb
@@ -228,7 +231,10 @@ handle to the uncompiled module for the generation-based eval (Engine) and for s
 without the compile wrapper prefix).
 """
 orig_model = model
-model = torch.compile(model, dynamic=False)
+# [AI] torch.compile returns a wrapper that passes attribute and method access through to the GPT inside it. It is
+# [AI] annotated as GPT so the editor still knows what `model.` offers; `type: ignore` is there because the
+# [AI] declared return type of torch.compile is just "a callable".
+model: GPT = torch.compile(model, dynamic=False) # type: ignore[assignment]
 depth = model.config.n_layer
 # [AI] Estimated FLOPs for one token's forward+backward pass; used only for reporting total FLOPs and MFU.
 num_flops_per_token = model.estimate_flops()
@@ -347,7 +353,7 @@ in the space that is left. Whatever space cannot be filled is padded (not trunca
 is thrown away. Each row starts at a conversation boundary, i.e. with <|bos|>. Distributed: rank r reads
 dataset items r, r+world, r+2*world, ... so ranks never train on the same example in a pass.
 """
-def sft_data_generator_bos_bestfit(split, buffer_size=100):
+def sft_data_generator_bos_bestfit(split: str, buffer_size: int = 100) -> Iterator[tuple[Tensor, Tensor]]:
     """
     BOS-aligned dataloader for SFT with bestfit-pad packing.
 
@@ -378,7 +384,7 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     better packing (less padding) at the cost of more CPU work per pick (linear scan of the buffer, in
     pure Python).
     """
-    conv_buffer = []
+    conv_buffer: list[tuple[list[int], list[int]]] = []
     """
     [AI] cursor = next dataset index to fetch/tokenize (runs ahead of what has actually been used because of
     the buffer); consumed = number of conversations really placed into rows. consumed (not cursor) is used
@@ -395,7 +401,7 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     <|assistant_end|> token. Mask is 0 for BOS, user messages, special-token markers and tool *outputs*
     (those come from the calculator at inference time, not from the model).
     """
-    def refill_buffer():
+    def refill_buffer() -> None:
         nonlocal cursor, epoch
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
@@ -551,7 +557,7 @@ progress = 0 # will go from 0 to 1 over the course of the epoch
 warmdown_ratio=0.5, final_lr_frac=0) the LR is flat for the first half of training and decays linearly to
 0 in the second half. progress is the fraction of training done (0..1).
 """
-def get_lr_multiplier(progress):
+def get_lr_multiplier(progress: float) -> float:
     """
     [AI] The tiny 1e-8 keeps the multiplier from being exactly zero on the very first step. When warmup_ratio=0
     this branch is never taken, so there is no division by zero.
@@ -573,7 +579,7 @@ def get_lr_multiplier(progress):
 [AI] Muon's momentum coefficient is ramped from 0.85 to 0.95 over the first 300 steps (the same schedule shape
 that base_train.py uses): less inertia early when gradients are changing quickly, more smoothing later.
 """
-def get_muon_momentum(it):
+def get_muon_momentum(it: int) -> float:
     frac = min(it / 300, 1)
     momentum = (1 - frac) * 0.85 + frac * 0.95
     return momentum
@@ -665,7 +671,7 @@ while True:
             'ARC-Easy': 0.25, 'ARC-Challenge': 0.25, 'MMLU': 0.25,
             'GSM8K': 0.0, 'HumanEval': 0.0,
         }
-        task_results = {}
+        task_results: dict[str, float] = {}
         for task_name in all_tasks:
             """
             [AI] Categorical tasks (multiple-choice) are scored by comparing logits of the answer letters and
@@ -679,7 +685,7 @@ while True:
             print0(f"  {task_name}: {100*acc:.2f}%")
         # Compute ChatCORE metrics (mean centered accuracy, ranges from 0=random to 1=perfect)
         # [AI] Centered accuracy = (acc - baseline) / (1 - baseline): 0 = chance level, 1 = perfect.
-        def centered_mean(tasks):
+        def centered_mean(tasks: Collection[str]) -> float:
             return sum((task_results[t] - baseline_accuracies[t]) / (1.0 - baseline_accuracies[t]) for t in tasks) / len(tasks)
         chatcore = centered_mean(all_tasks)
         chatcore_cat = centered_mean(categorical_tasks)

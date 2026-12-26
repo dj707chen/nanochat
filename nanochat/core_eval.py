@@ -7,6 +7,7 @@ TODOs:
 - All tasks ~match except for squad. We get 31% reference is 37%. Figure out why.
 """
 import random
+from typing import Any
 
 """
 [AI] OVERVIEW (CORE benchmark): CORE (from the DCLM paper) is a suite of ~20 small tasks used to score a base
@@ -23,6 +24,9 @@ model infers the task purely from the prompt). Three task types are supported:
 from jinja2 import Template
 import torch
 import torch.distributed as dist
+from torch import Tensor
+
+from nanochat.tokenizer import RustBPETokenizer
 
 # -----------------------------------------------------------------------------
 # Prompt rendering utilities
@@ -32,7 +36,7 @@ import torch.distributed as dist
 All prompts share the same prefix and differ only in the final choice text; the model's loss on that
 differing part is the score for the choice. Returns list[str] (one per choice).
 """
-def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
+def render_prompts_mc(item: dict[str, Any], continuation_delimiter: str, fewshot_examples: list[dict[str, Any]] | None = None) -> list[str]:
     """Render complete prompts for a multiple choice question"""
     """
     [AI] Jinja2 template: `{% for %}` loops over few-shot examples, printing each one's question and its CORRECT
@@ -59,7 +63,7 @@ def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
 [AI] Schema tasks (Winograd-like): the candidates are alternative CONTEXTS that precede an identical
 continuation. One prompt per context option; the continuation text is the same in every prompt.
 """
-def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
+def render_prompts_schema(item: dict[str, Any], continuation_delimiter: str, fewshot_examples: list[dict[str, Any]] | None = None) -> list[str]:
     """Render complete prompts for a schema question"""
     template_str = """
 {%- for example in fewshot_examples -%}
@@ -83,7 +87,7 @@ def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
 [AI] Language-modeling tasks: returns two prompts that differ only in whether the true continuation is appended.
 The first marks the boundary (where the continuation starts in token space); the second is the one scored.
 """
-def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
+def render_prompts_lm(item: dict[str, Any], continuation_delimiter: str, fewshot_examples: list[dict[str, Any]] | None = None) -> list[str]:
     """
     Render complete prompt for a language modeling task.
     Notice that we manually trim the context in the template,
@@ -118,7 +122,7 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
 same question, different ending) or common suffix (schema: different context, same ending).
 Returns how many leading (or trailing) tokens are identical across ALL sequences.
 """
-def find_common_length(token_sequences, direction='left'):
+def find_common_length(token_sequences: list[list[int]], direction: str = 'left') -> int:
     """
     Find the length of the common prefix or suffix across token sequences
     - direction: 'left' for prefix, 'right' for suffix
@@ -143,7 +147,7 @@ def find_common_length(token_sequences, direction='left'):
 Because the model is causal (a position only sees earlier tokens), right padding doesn't affect the logits
 at real positions, and padded positions are never scored (indices stop at each sequence's true end).
 """
-def stack_sequences(tokens, pad_token_id):
+def stack_sequences(tokens: list[list[int]], pad_token_id: int) -> Tensor:
     """Stack up a list of token sequences, pad to longest on the right"""
     bsz, seq_len = len(tokens), max(len(x) for x in tokens)
     # [AI] Pre-fill with the pad id, then overwrite the real tokens row by row.
@@ -157,7 +161,7 @@ def stack_sequences(tokens, pad_token_id):
 [AI] Tokenize all choice prompts (each prefixed with BOS). Since they share the same question text, the common
 token prefix is the context; everything after it is the answer span [start, end) for each choice.
 """
-def batch_sequences_mc(tokenizer, prompts):
+def batch_sequences_mc(tokenizer: RustBPETokenizer, prompts: list[str]) -> tuple[list[list[int]], list[int], list[int]]:
     # In multiple choice, contexts are the same but the continuation is different (common prefix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     # figure out the start and end of each continuation
@@ -172,7 +176,7 @@ def batch_sequences_mc(tokenizer, prompts):
 shared-suffix region [end - suffix_length, end). We compare how likely the same ending is under each
 context.
 """
-def batch_sequences_schema(tokenizer, prompts):
+def batch_sequences_schema(tokenizer: RustBPETokenizer, prompts: list[str]) -> tuple[list[list[int]], list[int], list[int]]:
     # In schema tasks, contexts vary but continuation is the same (common suffix)
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     # figure out the start and end of each context
@@ -186,7 +190,7 @@ def batch_sequences_schema(tokenizer, prompts):
 [AI] Token-level boundary for the LM task: the 'without' prompt is a prefix of the 'with' prompt, so the
 continuation to predict is tokens_with[start_idx:end_idx]. Only one sequence (batch of 1) is needed.
 """
-def batch_sequences_lm(tokenizer, prompts):
+def batch_sequences_lm(tokenizer: RustBPETokenizer, prompts: list[str]) -> tuple[list[list[int]], list[int], list[int]]:
     # In LM tasks, we have two prompts: without and with continuation
     tokens = tokenizer(prompts, prepend=tokenizer.get_bos_token_id())
     tokens_without, tokens_with = tokens
@@ -204,14 +208,14 @@ argmax token the model predicts at each position. 'Loss at position t' = how sur
 token t+1 given tokens <= t.
 """
 @torch.no_grad()
-def forward_model(model, input_ids):
+def forward_model(model: torch.nn.Module, input_ids: Tensor) -> tuple[Tensor, Tensor]:
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
     """
     batch_size, seq_len = input_ids.size()
     # [AI] Without targets the model returns logits of shape (B, T, vocab_size).
-    outputs = model(input_ids)
+    outputs: Tensor = model(input_ids)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
     """
     [AI] roll(-1) shifts left: target_ids[:, t] = input_ids[:, t+1] (the next token); the first token wraps to
@@ -244,7 +248,14 @@ right. Note each call runs a tiny batch (one row per answer choice), so GPU util
 comes from spreading examples across ranks in evaluate_task.
 """
 @torch.no_grad()
-def evaluate_example(idx, model, tokenizer, data, device, task_meta):
+def evaluate_example(
+    idx: int,
+    model: torch.nn.Module,
+    tokenizer: RustBPETokenizer,
+    data: list[dict[str, Any]],
+    device: torch.device,
+    task_meta: dict[str, Any],
+) -> bool:
     """Evaluate a single example, return True if correct, False otherwise"""
     item = data[idx]
     task_type = task_meta['task_type']
@@ -252,7 +263,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     continuation_delimiter = task_meta['continuation_delimiter']
 
     # Sample few-shot examples (excluding current item)
-    fewshot_examples = []
+    fewshot_examples: list[dict[str, Any]] = []
     if num_fewshot > 0:
         """
         [AI] Per-example seeded RNG => the same few-shot examples are chosen every run/rank, making scores
@@ -284,7 +295,7 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
     removed tokens.
     """
     if hasattr(model, 'max_seq_len') and model.max_seq_len is not None:
-        max_tokens = model.max_seq_len
+        max_tokens: int = model.max_seq_len
         new_tokens, new_start_idxs, new_end_idxs = [], [], []
         for t, s, e in zip(tokens, start_idxs, end_idxs):
             if len(t) > max_tokens:
@@ -347,7 +358,13 @@ def evaluate_example(idx, model, tokenizer, data, device, task_meta):
 dataset (a strided split), then an all_reduce(SUM) combines the 0/1 results so every rank ends up with the
 full correctness vector. Returns accuracy (fraction correct) for the task.
 """
-def evaluate_task(model, tokenizer, data, device, task_meta):
+def evaluate_task(
+    model: torch.nn.Module,
+    tokenizer: RustBPETokenizer,
+    data: list[dict[str, Any]],
+    device: torch.device,
+    task_meta: dict[str, Any],
+) -> float:
     """
     This function is responsible for evaluating one task across many examples.
     It also handles dispatch to all processes if the script is run with torchrun.

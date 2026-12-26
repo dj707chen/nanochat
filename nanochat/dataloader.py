@@ -17,11 +17,16 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
 """
 
+from collections.abc import Iterator
+from typing import Any
+
 import torch
 import pyarrow.parquet as pq
+from torch import Tensor
 
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
+from nanochat.tokenizer import RustBPETokenizer
 
 """
 [AI] INTENT: the lowest layer of the pipeline -- an endless stream of raw-text document batches read from the
@@ -29,7 +34,11 @@ parquet shards (see dataset.py), already split between DDP ranks and resumable f
 CONCEPT: pretraining data is just a long stream of documents. The stream is infinite (we loop over the
 data for multiple epochs); training length is decided by the training script, not by the data running out.
 """
-def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+def _document_batches(
+    split: str,
+    resume_state_dict: dict[str, int] | None,
+    tokenizer_batch_size: int,
+) -> Iterator[tuple[list[str], tuple[int, int, int]]]:
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
@@ -116,11 +125,11 @@ Args: buffer_size = how many tokenized docs to hold as candidates for best-fit (
 but more memory and a longer Python scan per placement); tokenizer_threads/batch_size control tokenization.
 """
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
-    tokenizer, B, T, split,
-    tokenizer_threads=4, tokenizer_batch_size=128,
-    device="cuda", resume_state_dict=None,
-    buffer_size=1000
-):
+    tokenizer: RustBPETokenizer, B: int, T: int, split: str,
+    tokenizer_threads: int = 4, tokenizer_batch_size: int = 128,
+    device: str | torch.device = "cuda", resume_state_dict: dict[str, int] | None = None,
+    buffer_size: int = 1000
+) -> Iterator[tuple[Tensor, Tensor, dict[str, int]]]:
     """
     BOS-aligned dataloader with Best-Fit Cropping.
 
@@ -146,7 +155,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     # [AI] BOS = 'beginning of sequence' special token; marks where each document starts.
     bos_token = tokenizer.get_bos_token_id()
     # [AI] Pool of already-tokenized documents (each a list[int]) waiting to be packed into rows.
-    doc_buffer = []
+    doc_buffer: list[list[int]] = []
     pq_idx, rg_idx, epoch = 0, 0, 1
 
     """
@@ -154,7 +163,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     add the token lists to doc_buffer. nonlocal: also remember the stream position so it can be saved for
     resumption.
     """
-    def refill_buffer():
+    def refill_buffer() -> None:
         nonlocal pq_idx, rg_idx, epoch
         doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
@@ -262,7 +271,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         yield inputs, targets, state_dict
 
 # [AI] Convenience wrapper for callers that don't need resume state (e.g. evaluation): drops the 3rd tuple item.
-def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
+def tokenizing_distributed_data_loader_bos_bestfit(*args: Any, **kwargs: Any) -> Iterator[tuple[Tensor, Tensor]]:
     """Helper that omits state_dict from yields."""
     for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
         yield inputs, targets

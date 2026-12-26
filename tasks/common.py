@@ -22,6 +22,8 @@ import os
 import json
 import random
 import urllib.request
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -45,23 +47,23 @@ class HubDataset:
     [AI] permutation: optional integer array that maps logical row i -> physical row permutation[i]. This
     implements shuffling WITHOUT copying or reordering the underlying table.
     """
-    def __init__(self, table, permutation=None):
+    def __init__(self, table: pa.Table, permutation: np.ndarray | None = None) -> None:
         self.table = table
         self.permutation = permutation
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.table.num_rows
 
     """
     [AI] Returns a new HubDataset sharing the same table but with a seeded random order, so every run (and
     every distributed rank) sees the same deterministic ordering.
     """
-    def shuffle(self, seed):
+    def shuffle(self, seed: int) -> "HubDataset":
         # matches datasets.Dataset.shuffle(seed=seed) exactly, row order comes out identical
         permutation = np.random.default_rng(seed).permutation(len(self))
         return HubDataset(self.table, permutation)
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict[str, Any]:
         # [AI] Translate the logical (possibly shuffled) index to the row number in the Arrow table.
         physical_index = index if self.permutation is None else int(self.permutation[index])
         """
@@ -77,7 +79,7 @@ class HubDataset:
 disk: <base_dir>/task_data/<repo>/<subset>/<split>/{00000.parquet, ..., manifest.json}. Parquet is a
 compressed columnar file format; each dataset has an auto-generated parquet export on the Hub.
 """
-def load_hub_dataset(repo_id, subset="default", split="train"):
+def load_hub_dataset(repo_id: str, subset: str = "default", split: str = "train") -> HubDataset:
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
     Every dataset on the hub has an auto-generated parquet export. We list the parquet
@@ -139,7 +141,7 @@ class Task:
     [AI] Logical view over the dataset like Python's slice(start, stop, step): nothing is copied. Useful for
     e.g. holding out part of a dataset or evaluating only a subset.
     """
-    def __init__(self, start=0, stop=None, step=1):
+    def __init__(self, start: int = 0, stop: int | None = None, step: int = 1) -> None:
         # allows a lightweight logical view over a dataset
         assert start >= 0, f"Start must be non-negative, got {start}"
         assert stop is None or stop >= start, f"Stop should be greater than or equal to start, got {stop} and {start}"
@@ -153,18 +155,18 @@ class Task:
     multiple choice, graded by which answer letter gets the highest logit (e.g. MMLU, ARC).
     """
     @property
-    def eval_type(self):
+    def eval_type(self) -> str:
         # one of 'generative' | 'categorical'
         raise NotImplementedError
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         raise NotImplementedError
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         raise NotImplementedError
 
     # [AI] Number of items in the sliced view = ceil((stop - start) / step), computed with integer arithmetic.
-    def __len__(self):
+    def __len__(self) -> int:
         start = self.start
         stop = self.num_examples() if self.stop is None else self.stop
         step = self.step
@@ -177,13 +179,13 @@ class Task:
     [AI] Map the logical index in the view to the underlying dataset index (start + index * step) and build the
     conversation lazily (get_example is called every time; nothing is cached).
     """
-    def __getitem__(self, index: int):
+    def __getitem__(self, index: int) -> dict[str, Any]:
         assert isinstance(index, int), f"Index must be an integer, got {type(index)}"
         physical_index = self.start + index * self.step
         conversation = self.get_example(physical_index)
         return conversation
 
-    def evaluate(self, problem, completion):
+    def evaluate(self, problem: dict[str, Any], completion: str) -> bool | int:
         raise NotImplementedError
 
 
@@ -198,7 +200,7 @@ class TaskMixture(Task):
     Fun trick: if you wish to oversample any task, just pass it in multiple times in the list.
     """
 
-    def __init__(self, tasks, **kwargs):
+    def __init__(self, tasks: Sequence[Task], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # tasks is a list of Task objects
         self.tasks = tasks
@@ -211,7 +213,7 @@ class TaskMixture(Task):
         mixture. The list is shuffled once with a fixed seed (42), so the order is deterministic and
         reproducible across runs/ranks.
         """
-        self.index_map = []
+        self.index_map: list[tuple[int, int]] = []
         for task_idx, task_length in enumerate(self.lengths):
             for local_idx in range(task_length):
                 self.index_map.append((task_idx, local_idx))
@@ -220,14 +222,14 @@ class TaskMixture(Task):
         rng.shuffle(self.index_map)
         # Note: this is not the most elegant or best solution, but it's ok for now
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.num_conversations
 
     """
     [AI] Look up the shuffled position, then delegate to the sub-task. Listing a task twice in `tasks` simply
     adds its examples twice to index_map, i.e. oversamples it.
     """
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         """
         Access conversations according to a deterministic shuffle of all examples.
         This ensures tasks are mixed throughout training, regardless of dataset size.
@@ -247,20 +249,20 @@ class TaskSequence(Task):
     This is useful for cases that require a training curriculum.
     """
 
-    def __init__(self, tasks, **kwargs):
+    def __init__(self, tasks: Sequence[Task], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.tasks = tasks
         self.lengths = [len(task) for task in self.tasks]
         self.num_conversations = sum(self.lengths)
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return self.num_conversations
 
     """
     [AI] Walk through the sub-tasks, subtracting each task's length until the index falls inside one of them (a
     linear scan over the number of tasks, which is small).
     """
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         assert 0 <= index < self.num_conversations, f"Index {index} out of range for sequence with {self.num_conversations} conversations"
         for task_idx, task_length in enumerate(self.lengths):
             if index < task_length:
@@ -279,7 +281,7 @@ class TaskSequence(Task):
 [AI]   Respond only with the letter of the correct answer.
 The model is expected to reply with just the letter, which categorical evaluation reads off the logits.
 """
-def render_mc(question, letters, choices):
+def render_mc(question: str, letters: Sequence[str], choices: Sequence[str]) -> str:
     """
     The common multiple choice rendering format we will use.
 

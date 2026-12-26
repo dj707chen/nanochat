@@ -13,6 +13,7 @@ tests pass ("functional correctness", the basis of the pass@k metric: k samples 
 passes).
 """
 import re
+from typing import Any
 from nanochat.execution import execute_code
 from tasks.common import Task, load_hub_dataset
 
@@ -20,7 +21,7 @@ from tasks.common import Task, load_hub_dataset
 [AI] The model's code may omit imports that the original prompt had at the top, so we copy them from the
 prompt.
 """
-def extract_imports(prompt):
+def extract_imports(prompt: str) -> str:
     """Extract import statements from the beginning of a code block."""
     imports = []
     for line in prompt.split('\n'):
@@ -34,7 +35,7 @@ def extract_imports(prompt):
     return '\n'.join(imports)
 
 # [AI] LLMs often answer in markdown. Pull the code out of the first fenced block if present.
-def extract_program(completion):
+def extract_program(completion: str) -> str:
     """
     Extract Python code from LLM completion.
 
@@ -64,20 +65,20 @@ def extract_program(completion):
 # [AI] This dataset has a single "test" split of 164 problems.
 class HumanEval(Task):
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # note: this dataset has no named subsets, its parquet config on the hub is "openai_humaneval"
         # [AI] Fixed-seed shuffle for a deterministic order.
         self.ds = load_hub_dataset("openai/openai_humaneval", subset="openai_humaneval", split="test").shuffle(seed=42)
 
     @property
-    def eval_type(self):
+    def eval_type(self) -> str:
         return 'generative'
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return len(self.ds)
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         """ Get a single problem from the dataset. """
         row = self.ds[index]
         prompt = row['prompt'] # prompts in HumanEval are the beginning of the program
@@ -109,7 +110,7 @@ class HumanEval(Task):
     call that runs the tests against the function. If an assertion fails or the code crashes, the run
     fails.
     """
-    def evaluate(self, conversation, completion):
+    def evaluate(self, conversation: dict[str, Any], completion: str) -> bool:
         """ Given (conversation, completion), return boolean success of the completion. """
         # the prompt will contain the imports and the function signature
         imports = extract_imports(conversation['messages'][0]['content'])

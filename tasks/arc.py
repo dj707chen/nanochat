@@ -9,6 +9,7 @@ https://huggingface.co/datasets/allenai/ai2_arc
 'ARC-Challenge' is a difficulty split. It is a CATEGORICAL task: graded by comparing logits of the answer
 letters, not by generating text. Chance level is ~25% (most questions have 4 options).
 """
+from typing import Any
 from tasks.common import Task, load_hub_dataset, render_mc
 
 """
@@ -17,7 +18,7 @@ correct letter.
 """
 class ARC(Task):
 
-    def __init__(self, subset, split, **kwargs):
+    def __init__(self, subset: str, split: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         assert subset in ["ARC-Easy", "ARC-Challenge"], "ARC subset must be ARC-Easy or ARC-Challenge"
         assert split in ["train", "validation", "test"], "ARC split must be train|validation|test"
@@ -29,13 +30,13 @@ class ARC(Task):
 
     @property
     # [AI] Tells scripts/chat_eval.py to use the logit-based multiple-choice loop.
-    def eval_type(self):
+    def eval_type(self) -> str:
         return 'categorical'
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return len(self.ds)
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         row = self.ds[index]
         question = row["question"] # the question text
         choices = row["choices"]["text"] # the text of each choice
@@ -66,7 +67,7 @@ class ARC(Task):
     [AI] Grading is a string comparison of the predicted letter with the reference letter (the last message's
     content).
     """
-    def evaluate(self, conversation, assistant_response):
+    def evaluate(self, conversation: dict[str, Any], assistant_response: str) -> bool:
         # the assert here is not strictly speaking needed, but currently the way we eval, we expect this to be true
         # I'm going to leave the assert here to prevent footguns, but possibly in the future can remove it.
         assert assistant_response in conversation['letters'], f"ARC answer {assistant_response} is expected to be one of {conversation['letters']}"

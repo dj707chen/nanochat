@@ -24,6 +24,7 @@ message parts, which the tokenizer renders with special tokens (<|python_start|>
 expression with a safe calculator, and injects the result tokens back into the model's context (tool use).
 """
 import re
+from typing import Any
 from tasks.common import Task, load_hub_dataset
 
 
@@ -36,7 +37,7 @@ GSM_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
 [AI] Returns the answer as a normalized string (thousands separators removed), or None if no "#### <number>"
 exists (then the response can never match a reference answer, so it counts as wrong).
 """
-def extract_answer(completion):
+def extract_answer(completion: str) -> str | None:
     """
     Extract the numerical answer after #### marker.
     Follows official code for normalization:
@@ -54,7 +55,7 @@ def extract_answer(completion):
 # [AI] Subsets: "main" (original solutions) or "socratic" (solutions phrased as guiding sub-questions).
 class GSM8K(Task):
 
-    def __init__(self, subset, split, **kwargs):
+    def __init__(self, subset: str, split: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         assert subset in ["main", "socratic"], "GSM8K subset must be main|socratic"
         assert split in ["train", "test"], "GSM8K split must be train|test"
@@ -62,13 +63,13 @@ class GSM8K(Task):
         self.ds = load_hub_dataset("openai/gsm8k", subset, split=split).shuffle(seed=42)
 
     @property
-    def eval_type(self):
+    def eval_type(self) -> str:
         return 'generative'
 
-    def num_examples(self):
+    def num_examples(self) -> int:
         return len(self.ds)
 
-    def get_example(self, index):
+    def get_example(self, index: int) -> dict[str, Any]:
         """ Get a single problem from the dataset. """
         row = self.ds[index]
         question = row['question'] # string of the question prompt
@@ -79,7 +80,7 @@ class GSM8K(Task):
         [AI] Build the assistant message as a LIST OF PARTS instead of one string, so tool calls stay separate
         from text.
         """
-        assistant_message_parts = []
+        assistant_message_parts: list[dict[str, str]] = []
         """
         [AI] The capturing group (...) makes re.split KEEP the <<...>> segments in the result: e.g. "a
         <<1+2=3>> b" -> ["a ", "<<1+2=3>>", " b"]. Then each piece is either a tool call or plain text.
@@ -132,7 +133,7 @@ class GSM8K(Task):
     [AI] Grading for GENERATIVE evaluation: exact match on the extracted final number (string comparison, so
     "10" and "10.0" would differ). Returns 1 if correct else 0.
     """
-    def evaluate(self, conversation, assistant_response):
+    def evaluate(self, conversation: dict[str, Any], assistant_response: str) -> int:
         """
         Given (conversation, completion), return evaluation outcome (0 = wrong, 1 = correct)
         Note that:
@@ -164,7 +165,7 @@ class GSM8K(Task):
     [AI] RL (reinforcement learning) needs a scalar reward per sampled completion: here 1.0 if the final answer
     is right, else 0.0 (a sparse, verifiable reward).
     """
-    def reward(self, conversation, assistant_response):
+    def reward(self, conversation: dict[str, Any], assistant_response: str) -> float:
         """
         Used during RL. To keep things simple, just re-use the evaluation above.
         Later this could be made more complex (e.g. format matching etc.)

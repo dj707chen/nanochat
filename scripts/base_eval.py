@@ -40,10 +40,12 @@ import random
 import zipfile
 import tempfile
 import argparse
+from typing import Any
 import torch
 
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, autodetect_device_type, download_file_with_lock
-from nanochat.tokenizer import get_token_bytes
+from nanochat.gpt import GPT
+from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.checkpoint_manager import load_model
 from nanochat.core_eval import evaluate_task
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
@@ -61,7 +63,7 @@ EVAL_BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundl
 
 
 # [AI] Callback handed to download_file_with_lock below: it runs once the zip has been downloaded to file_path.
-def place_eval_bundle(file_path):
+def place_eval_bundle(file_path: str) -> None:
     """Unzip eval_bundle.zip and place it in the base directory."""
     base_dir = get_base_dir()
     eval_bundle_dir = os.path.join(base_dir, "eval_bundle")
@@ -83,7 +85,7 @@ def place_eval_bundle(file_path):
 baseline of that task, and average the centered scores. Centering makes tasks with different chance levels
 (e.g. 4-way multiple choice = 25%, 2-way = 50%) contribute on the same 0..1 scale.
 """
-def evaluate_core(model, tokenizer, device, max_per_task=-1):
+def evaluate_core(model: GPT, tokenizer: RustBPETokenizer, device: torch.device, max_per_task: int = -1) -> dict[str, Any]:
     """
     Evaluate a base model on the CORE benchmark.
     Returns dict with results, centered_results, and core_metric.
@@ -111,7 +113,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
     [AI] Random-guess accuracy per task, as a PERCENTAGE (0-100) in the CSV (e.g. 25 for 4-way multiple
     choice). That is why it is multiplied by 0.01 when centering below.
     """
-    random_baselines = {}
+    random_baselines: dict[str, float] = {}
     with open(eval_meta_data, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -120,8 +122,8 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
             random_baselines[task_name] = float(random_baseline)
 
     # Evaluate each task
-    results = {}
-    centered_results = {}
+    results: dict[str, float] = {}
+    centered_results: dict[str, float] = {}
     """
     [AI] Tasks are evaluated sequentially. Each task is a list of examples; evaluate_task
     (nanochat/core_eval.py) splits the examples across ranks.
@@ -200,7 +202,7 @@ def evaluate_core(model, tokenizer, device, max_per_task=-1):
 # -----------------------------------------------------------------------------
 # Main
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Base model evaluation")
     parser.add_argument('--eval', type=str, default='core,bpb,sample', help='Comma-separated evaluations to run: core,bpb,sample (default: all)')
     parser.add_argument('--model-tag', type=str, default=None, help='nanochat model tag to identify the checkpoint directory')

@@ -13,6 +13,7 @@ import argparse
 import time
 import requests
 import pyarrow.parquet as pq
+from collections.abc import Callable, Iterator
 from multiprocessing import Pool
 
 from nanochat.common import get_base_dir
@@ -30,7 +31,7 @@ BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resol
 # [AI] Highest shard index. The last shard is reserved as the validation split; all others are training.
 MAX_SHARD = 6542 # the last datashard is shard_06542.parquet
 # [AI] Zero-padded to 5 digits (shard_00000 ... shard_06542) so lexicographic sort == numeric order.
-index_to_filename = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
+index_to_filename: Callable[[int], str] = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
 base_dir = get_base_dir()
 # [AI] Local cache directory for the shards, inside the nanochat base dir (see common.get_base_dir).
 DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
@@ -42,7 +43,7 @@ DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
 [AI] INTENT: return the sorted absolute paths of all shard files on disk. Sorting matters: callers assume the
 LAST file in the list is the validation shard (see parquets_iter_batched / dataloader).
 """
-def list_parquet_files(data_dir=None, warn_on_legacy=False):
+def list_parquet_files(data_dir: str | None = None, warn_on_legacy: bool = False) -> list[str]:
     """ Looks into a data dir and returns full paths to all parquet files. """
     data_dir = DATA_DIR if data_dir is None else data_dir
 
@@ -84,7 +85,7 @@ read independently. Reading one row group at a time bounds memory use (we never 
 gives a natural unit for splitting work across DDP ranks: rank r takes row groups r, r+W, r+2W, ...
 (start=rank, step=world_size), so ranks see disjoint documents without any communication.
 """
-def parquets_iter_batched(split, start=0, step=1):
+def parquets_iter_batched(split: str, start: int = 0, step: int = 1) -> Iterator[list[str]]:
     """
     Iterate through the dataset, in batches of underlying row_groups for efficiency.
     - split can be "train" or "val". the last parquet file will be val.
@@ -108,7 +109,7 @@ def parquets_iter_batched(split, start=0, step=1):
 [AI] INTENT: robustly fetch one shard over HTTP. Safe to call repeatedly (skips existing files) and to run in
 parallel from several worker processes (each call handles a different shard index).
 """
-def download_single_file(index):
+def download_single_file(index: int) -> bool:
     """ Downloads a single file index, with some backoff """
 
     # Construct the local filepath for this file and skip if it already exists

@@ -18,6 +18,7 @@ because BPE training over billions of characters is slow in pure Python.
 import os
 import time
 import argparse
+from collections.abc import Iterator
 import torch
 from nanochat.tokenizer import RustBPETokenizer
 from nanochat.common import get_base_dir
@@ -57,7 +58,7 @@ print(f"vocab_size: {args.vocab_size:,}")
 [AI] A generator that streams training text lazily from the parquet dataset files so the whole corpus never has
 to sit in memory. rustbpe consumes this iterator directly.
 """
-def text_iterator():
+def text_iterator() -> Iterator[str]:
     """
     1) Flatten the batches into a single iterator
     2) Crop every document to args.doc_cap characters

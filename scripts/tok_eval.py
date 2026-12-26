@@ -183,8 +183,8 @@ if val_text:
 
 # Try out current default compared to GPT-2 and GPT-4 tokenizers
 # [AI] tokenizer_results[tokenizer_name][text_name] = {bytes, tokens, ratio}; vocab_sizes[tokenizer_name] = size
-tokenizer_results = {}
-vocab_sizes = {}
+tokenizer_results: dict[str, dict[str, dict[str, float]]] = {}
+vocab_sizes: dict[str, int] = {}
 
 # [AI] For each tokenizer: load it, then encode every text and record bytes / tokens / ratio.
 for tokenizer_name in ["gpt2", "gpt4", "ours"]:
@@ -235,7 +235,12 @@ print(f"Ours: {vocab_sizes['ours']}")
 and the relative saving of ours in tokens: (baseline_tokens - our_tokens) / baseline_tokens * 100
 (positive = ours needs fewer tokens).
 """
-def print_comparison(baseline_name, baseline_results, ours_results, all_text):
+def print_comparison(
+    baseline_name: str,
+    baseline_results: dict[str, dict[str, float]],
+    ours_results: dict[str, dict[str, float]],
+    all_text: list[tuple[str, str]],
+) -> None:
     """Print comparison table between baseline tokenizer and ours."""
     print(f"\nComparison with {baseline_name}:")
     print("=" * 95)

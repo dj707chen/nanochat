@@ -27,18 +27,27 @@ Notable features:
 # [AI]   H = number of query heads, H_kv = number of key/value heads, D = head_dim = C / H, V = vocab size.
 # [AI] "Residual stream" = the running tensor x of shape (B, T, C) that every sub-layer reads from and ADDS to.
 # [AI] =====================================================================================================
+from collections.abc import Iterator
 from functools import partial
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch import Tensor
 
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
+
+# [AI] Needed only for type annotations. TYPE_CHECKING is False when the code runs, so this import never happens
+# [AI] at runtime; a normal import would be circular (engine.py imports checkpoint_manager.py, which imports this
+# [AI] file). That is also why the annotations below put the name in quotes: "KVCache | None".
+if TYPE_CHECKING:
+    from nanochat.engine import KVCache
 
 # [AI] A dataclass is just a typed bag of hyper-parameters; it holds no tensors and does no computation.
 @dataclass
@@ -68,7 +77,7 @@ class GPTConfig:
 # [AI] RMSNorm: y = x / sqrt(mean(x^2) + eps), computed over the last dim (C). Unlike LayerNorm it does not
 # [AI] subtract the mean, and here it has NO learnable scale/bias (hence a free function, not a Module).
 # [AI] It keeps activations at a consistent scale (RMS ~ 1) which stabilises training of deep networks.
-def norm(x):
+def norm(x: Tensor) -> Tensor:
     # [AI] Shape-preserving: (..., C) -> (..., C). The normalized-shape tuple says "normalize over the last dim
     # [AI] only".
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
@@ -81,7 +90,7 @@ class Linear(nn.Linear):
     """nn.Linear that casts weights to match input dtype in forward.
     Replaces autocast: master weights stay fp32 for optimizer precision,
     but matmuls run in the activation dtype (typically bf16 from embeddings)."""
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         # [AI] F.linear computes x @ W^T (there is no bias in this model): (..., in) -> (..., out).
         return F.linear(x, self.weight.to(dtype=x.dtype))
 
@@ -90,7 +99,7 @@ class Linear(nn.Linear):
 # [AI] that is mixed into their attention VALUES. This predicate picks every other layer, and (because the
 # [AI] parity is tied to the last layer's index) always includes the final layer.
 # [AI] E.g. n_layer=12 -> layers 1, 3, 5, 7, 9, 11.
-def has_ve(layer_idx, n_layer):
+def has_ve(layer_idx: int, n_layer: int) -> bool:
     """Returns True if GPT layer should have Value Embedding (alternating, last layer always included)."""
     return layer_idx % 2 == (n_layer - 1) % 2
 
@@ -98,7 +107,7 @@ def has_ve(layer_idx, n_layer):
 # [AI] Instead of ADDING a position vector to the input, RoPE ROTATES each query/key vector by an angle that
 # [AI] grows with its position t. Since the score q.k only depends on the DIFFERENCE of the two rotation angles,
 # [AI] attention naturally sees RELATIVE distance (t_q - t_k). No learned parameters, applied to q and k only.
-def apply_rotary_emb(x, cos, sin):
+def apply_rotary_emb(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     # note: this rotates by -theta, the transpose of the textbook convention. Functionally
     # equivalent (only the relative q/k rotation matters), kept for checkpoint compatibility.
     assert x.ndim == 4  # multihead attention
@@ -119,7 +128,7 @@ def apply_rotary_emb(x, cos, sin):
 # [AI] Multi-head: C is split into H independent heads of size D so that different heads can learn different
 # [AI] relations (e.g. syntax vs. copying). Q, K, V are linear projections of the layer input.
 class CausalSelfAttention(nn.Module):
-    def __init__(self, config, layer_idx):
+    def __init__(self, config: GPTConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.n_head = config.n_head
@@ -140,7 +149,14 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(
+        self,
+        x: Tensor,                      # [AI] (B, T, C)
+        ve: Tensor | None,              # [AI] (B, T, H_kv*D), None on layers without a value embedding
+        cos_sin: tuple[Tensor, Tensor], # [AI] (cos, sin), each (1, T, 1, D/2)
+        window_size: tuple[int, int],   # [AI] (left, right) tokens this layer may attend to
+        kv_cache: "KVCache | None",     # [AI] None when training, a KVCache when the Engine generates
+    ) -> Tensor:                        # [AI] (B, T, C), same shape as x
         # [AI] x is the already-normalized residual stream (B, T, C) handed in by Block.forward.
         B, T, C = x.size()
 
@@ -148,9 +164,9 @@ class CausalSelfAttention(nn.Module):
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
         # [AI] c_q(x): (B, T, C) -> (B, T, H*D); .view splits the last dim into H heads of size D (no data copy).
         # [AI] k and v are analogous but with H_kv heads.
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        q: Tensor = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+        k: Tensor = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+        v: Tensor = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
         if ve is not None:
@@ -187,7 +203,7 @@ class CausalSelfAttention(nn.Module):
             # [AI] of O(T^2) and there is far less memory traffic. causal=True hides future tokens;
             # [AI] window_size=(left, 0) additionally hides tokens more than `left` positions back. GQA (H >
             # [AI] H_kv) is handled inside the kernel. q: (B, T, H, D), k/v: (B, T, H_kv, D) -> y: (B, T, H, D).
-            y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+            y: Tensor = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
         else:
             # Inference: use flash_attn_with_kvcache which handles cache management
             # [AI] KV cache: when generating, the K and V of already-processed tokens never change, so they are
@@ -223,12 +239,12 @@ class CausalSelfAttention(nn.Module):
 # [AI] attention does that). It expands to 4*C, applies a nonlinearity, and projects back. Most of a block's
 # [AI] parameters/FLOPs live here (8*C^2 weights vs 4*C^2 for attention when H_kv == H).
 class MLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config: GPTConfig) -> None:
         super().__init__()
         self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
         self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         # [AI] Expand: (B, T, C) -> (B, T, 4C).
         x = self.c_fc(x)
         # [AI] ReLU^2 activation: max(0, x)^2. Sparse like ReLU (zero for negatives) but smoother at 0 and
@@ -245,12 +261,12 @@ class MLP(nn.Module):
 # [AI] identity path `x + f(x)` gives gradients a direct route through many layers, which makes deep nets
 # [AI] trainable.
 class Block(nn.Module):
-    def __init__(self, config, layer_idx):
+    def __init__(self, config: GPTConfig, layer_idx: int) -> None:
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
         self.mlp = MLP(config)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(self, x: Tensor, ve: Tensor | None, cos_sin: tuple[Tensor, Tensor], window_size: tuple[int, int], kv_cache: "KVCache | None") -> Tensor:
         # [AI] Attention sub-layer: tokens exchange information. Output (B, T, C) is added to the residual stream.
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
         # [AI] MLP sub-layer: per-token processing, again added back to the residual stream.
@@ -262,7 +278,7 @@ class Block(nn.Module):
 # [AI] Besides the standard GPT recipe it includes a few extras (per-layer scalars, smear, backout, value
 # [AI] embeddings) -- see the comments at their definitions below.
 class GPT(nn.Module):
-    def __init__(self, config, pad_vocab_size_to=64):
+    def __init__(self, config: GPTConfig, pad_vocab_size_to: int = 64) -> None:
         """
         NOTE a major footgun: this __init__ function runs in meta device context (!!)
         Therefore, any calculations inside here are shapes and dtypes only, no actual data.
@@ -333,7 +349,7 @@ class GPT(nn.Module):
 
     # [AI] no_grad: initialization writes weights directly and must not be recorded by autograd.
     @torch.no_grad()
-    def init_weights(self):
+    def init_weights(self) -> None:
         """
         Initialize the full model in this one function for maximum clarity.
 
@@ -361,6 +377,7 @@ class GPT(nn.Module):
         # [AI] layer fed unit-variance inputs then produces roughly unit-variance outputs, keeping activations
         # [AI] well-scaled.
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
+        block: Block # [AI] type of the loop variable below; PyTorch can't tell the editor what a ModuleList holds
         for block in self.transformer.h:
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
@@ -422,7 +439,7 @@ class GPT(nn.Module):
     # [AI]   theta_i = base^(-2i/D);
     # [AI] position t gets angle t * theta_i. Low i = fast rotation (distinguishes neighbouring tokens), high i =
     # [AI] slow rotation (encodes long-range distance), so positions are encoded at many scales.
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
+    def _precompute_rotary_embeddings(self, seq_len: int, head_dim: int, base: float = 100000, device: torch.device | None = None) -> tuple[Tensor, Tensor]:
         # TODO: bump base theta more? e.g. 100K is more common more recently
         # autodetect the device from model embeddings
         if device is None:
@@ -444,7 +461,7 @@ class GPT(nn.Module):
         cos, sin = cos[None, :, None, :], sin[None, :, None, :] # add batch and head dims for later broadcasting
         return cos, sin
 
-    def _compute_window_sizes(self, config):
+    def _compute_window_sizes(self, config: GPTConfig) -> list[tuple[int, int]]:
         """
         Compute per-layer window sizes for sliding window attention.
 
@@ -471,7 +488,7 @@ class GPT(nn.Module):
             "S": (short_window, 0),
         }
         # Tile pattern across layers
-        window_sizes = []
+        window_sizes: list[tuple[int, int]] = []
         for layer_idx in range(config.n_layer):
             char = pattern[layer_idx % len(pattern)]
             window_sizes.append(char_to_window[char])
@@ -479,10 +496,10 @@ class GPT(nn.Module):
         window_sizes[-1] = (long_window, 0)
         return window_sizes
 
-    def get_device(self):
+    def get_device(self) -> torch.device:
         return self.transformer.wte.weight.device
 
-    def estimate_flops(self):
+    def estimate_flops(self) -> int:
         """
         Return the estimated FLOPs per token for the model (forward + backward).
         Each matmul weight parameter contributes 2 FLOPs (multiply *, accumulate +) in forward, and 2X that in backward => 2+4=6.
@@ -510,7 +527,7 @@ class GPT(nn.Module):
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
-    def num_matmul_params(self):
+    def num_matmul_params(self) -> int:
         """
         The number of parameters that participate in matmuls with the token stream,
         i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
@@ -523,7 +540,7 @@ class GPT(nn.Module):
         matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
         return matmul_params
 
-    def estimate_decode_flops(self, context_len):
+    def estimate_decode_flops(self, context_len: int) -> int:
         """
         Forward FLOPs to decode one token at a given context length during inference:
         2 FLOPs per matmul param, plus attention over min(context, window) per layer.
@@ -536,7 +553,7 @@ class GPT(nn.Module):
         decode_flops = 2 * self.num_matmul_params() + attn_flops
         return decode_flops
 
-    def estimate_prefill_flops(self, num_tokens):
+    def estimate_prefill_flops(self, num_tokens: int) -> int:
         """Forward FLOPs to prefill a prompt: causal, so token t attends to min(t, window)."""
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
@@ -551,7 +568,7 @@ class GPT(nn.Module):
         prefill_flops = 2 * self.num_matmul_params() * num_tokens + attn_flops
         return prefill_flops
 
-    def kv_bytes_per_token(self):
+    def kv_bytes_per_token(self) -> int:
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = COMPUTE_DTYPE.itemsize # the KV cache is kept in the compute dtype
@@ -559,7 +576,7 @@ class GPT(nn.Module):
         # [AI] (smaller H_kv) directly reduces KV-cache memory.
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
-    def kv_read_bytes(self, context_len):
+    def kv_read_bytes(self, context_len: int) -> int:
         """Bytes of KV cache *read* by one decode step at a given context length, per row.
         Sliding window layers only attend to (and read) the last `window` tokens."""
         head_dim = self.config.n_embd // self.config.n_head
@@ -572,7 +589,7 @@ class GPT(nn.Module):
             total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * min(context_len, window)
         return total
 
-    def num_scaling_params(self):
+    def num_scaling_params(self) -> dict[str, int]:
         """
         Return detailed parameter counts for scaling law analysis.
         Different papers use different conventions:
@@ -601,7 +618,14 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
+    def setup_optimizer(
+        self,
+        unembedding_lr: float = 0.004,
+        embedding_lr: float = 0.2,
+        matrix_lr: float = 0.02,
+        weight_decay: float = 0.0,
+        scalar_lr: float = 0.5,
+    ) -> MuonAdamW:
         # [AI] Optimizer design: the 2-D weight matrices inside the Blocks are trained with Muon (SGD-momentum
         # [AI] whose update matrix is approximately orthogonalized with a few Newton-Schulz iterations,
         # [AI] ns_steps); everything else (embeddings, lm_head, per-layer scalars) uses AdamW. Each parameter
@@ -653,7 +677,13 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def forward(
+        self,
+        idx: Tensor,
+        targets: Tensor | None = None,
+        kv_cache: "KVCache | None" = None,
+        loss_reduction: str = 'mean',
+    ) -> Tensor: # [AI] the loss if targets is given, otherwise the logits (B, T, vocab_size)
         # [AI] idx: (B, T) integer token ids. targets (training only): (B, T) where the label at position t is
         # [AI] the token at position t+1, i.e. the next-token prediction target.
         B, T = idx.size()
@@ -669,7 +699,7 @@ class GPT(nn.Module):
 
         # Embed the tokens
         # [AI] Embedding lookup: (B, T) int ids -> (B, T, C) vectors.
-        x = self.transformer.wte(idx) # embed current token
+        x: Tensor = self.transformer.wte(idx) # embed current token
         x = x.to(COMPUTE_DTYPE) # ensure activations are in compute dtype (no-op usually, but active for fp16 code path)
         x = norm(x)
 
@@ -706,14 +736,15 @@ class GPT(nn.Module):
         x0 = x  # save initial normalized embedding for x0 residual
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
-        x_backout = None
+        x_backout: Tensor | None = None
+        block: Block # [AI] type of the loop variable below, as in init_weights
         for i, block in enumerate(self.transformer.h):
             # [AI] Per-layer learned scalars (0-d tensors) rescale the residual stream and blend x0 back in;
             # [AI] shapes stay (B, T, C).
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             # [AI] Only layers listed in value_embeds look up an extra per-token embedding: (B, T) -> (B, T,
             # [AI] H_kv*D).
-            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+            ve: Tensor | None = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             # [AI] Keep a reference to the residual stream at mid-depth (no copy is made).
             if i == backout_layer:
@@ -729,7 +760,7 @@ class GPT(nn.Module):
         # Forward the lm_head (compute logits)
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
         # [AI] One of the biggest matmuls: (B, T, C) x (C, V_pad) -> (B, T, V_pad).
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
+        logits: Tensor = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
         logits = logits[..., :self.config.vocab_size] # slice to remove padding
         logits = logits.float() # switch to fp32 for logit softcap and loss computation
         # [AI] Logit soft-capping: ~identity for |z| << 15 but smoothly saturates at +/-15. It bounds the logits
@@ -751,7 +782,7 @@ class GPT(nn.Module):
     # [AI] inference_mode: like no_grad but stricter (no autograd tracking at all), a bit faster/leaner for
     # [AI] generation.
     @torch.inference_mode()
-    def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):
+    def generate(self, tokens: list[int], max_tokens: int, temperature: float = 1.0, top_k: int | None = None, seed: int = 42) -> Iterator[int]:
         """
         Naive autoregressive streaming inference.
         To make it super simple, let's assume:
@@ -760,7 +791,7 @@ class GPT(nn.Module):
         """
         assert isinstance(tokens, list)
         device = self.get_device()
-        rng = None
+        rng: torch.Generator | None = None
         if temperature > 0:
             # [AI] A private seeded RNG makes sampling reproducible without touching the global random state.
             rng = torch.Generator(device=device)

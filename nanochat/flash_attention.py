@@ -21,14 +21,17 @@ FlashAttention is a fused GPU kernel that computes the same result in tiles with
 full matrix to GPU memory, so it is faster and uses far less memory. This file picks the best
 implementation available at import time and exposes one stable interface to the rest of the code.
 """
+from types import ModuleType
+
 import torch
 import torch.nn.functional as F
+from torch import Tensor
 
 
 # =============================================================================
 # Detection: Try to load FA3 on CUDA GPUs
 # =============================================================================
-def _load_flash_attention_3():
+def _load_flash_attention_3() -> ModuleType | None:
     """Try to load Flash Attention 3."""
     """
     [AI] INTENT: return the FA3 module if this machine can run it, else None (caller then uses SDPA).
@@ -72,10 +75,10 @@ _fa3 = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
 
 # Override for testing: set to 'fa3', 'sdpa', or None (auto)
-_override_impl = None
+_override_impl: str | None = None
 
 
-def _resolve_use_fa3():
+def _resolve_use_fa3() -> bool:
     """Decide once whether to use FA3, based on availability, override, and dtype."""
     if _override_impl == 'fa3':
         assert HAS_FA3, "Cannot override to FA3: not available on this hardware"
@@ -102,7 +105,7 @@ USE_FA3 = _resolve_use_fa3()
 # =============================================================================
 # SDPA helpers
 # =============================================================================
-def _sdpa_attention(q, k, v, window_size, enable_gqa):
+def _sdpa_attention(q: Tensor, k: Tensor, v: Tensor, window_size: tuple[int, int], enable_gqa: bool) -> Tensor:
     """
     SDPA attention with sliding window support.
     q, k, v are (B, H, T, D) format.
@@ -171,7 +174,7 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
-def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+def flash_attn_func(q: Tensor, k: Tensor, v: Tensor, causal: bool = False, window_size: tuple[int, int] = (-1, -1)) -> Tensor:
     """
     Flash Attention for training (no KV cache).
 
@@ -206,8 +209,16 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     return y.transpose(1, 2)  # back to (B, T, H, D)
 
 
-def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
-                            causal=False, window_size=(-1, -1)):
+def flash_attn_with_kvcache(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    k: Tensor | None = None,
+    v: Tensor | None = None,
+    cache_seqlens: Tensor | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+) -> Tensor:
     """
     Flash Attention with KV cache for inference.
 

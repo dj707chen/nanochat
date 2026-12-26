@@ -6,18 +6,20 @@ import os
 import re
 import json
 import logging
+from typing import Any
 import torch
+from torch import Tensor
 
 from nanochat.common import get_base_dir
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import get_tokenizer
+from nanochat.tokenizer import RustBPETokenizer, get_tokenizer
 from nanochat.common import setup_default_logging
 
 # Set up logging
 setup_default_logging()
 logger = logging.getLogger(__name__)
 # [AI] Log only on rank 0, so multi-GPU runs don't print every line once per process.
-def log0(message):
+def log0(message: str) -> None:
     if int(os.environ.get('RANK', 0)) == 0:
         logger.info(message)
 
@@ -25,7 +27,7 @@ def log0(message):
 [AI] BACKWARD COMPATIBILITY: the model architecture gained new config fields over time. Checkpoints saved before
 that lack them, so we fill in the value that reproduces the old behavior (mutates the dict in place).
 """
-def _patch_missing_config_keys(model_config_kwargs):
+def _patch_missing_config_keys(model_config_kwargs: dict[str, Any]) -> None:
     """Add default values for new config keys missing in old checkpoints."""
     # Old models were trained with full context (no sliding window)
     if "window_pattern" not in model_config_kwargs:
@@ -40,7 +42,7 @@ def _patch_missing_config_keys(model_config_kwargs):
 [AI] Same idea for weights: newer GPT versions have extra per-layer scalar parameters. If an old checkpoint lacks
 them, insert neutral values so load_state_dict(strict=True) succeeds and the function computed is unchanged.
 """
-def _patch_missing_keys(model_data, model_config):
+def _patch_missing_keys(model_data: dict[str, Tensor], model_config: GPTConfig) -> None:
     """Add default values for new parameters that may be missing in old checkpoints."""
     n_layer = model_config.n_layer
     # resid_lambdas defaults to 1.0 (identity scaling)
@@ -64,7 +66,14 @@ training hyperparameters, data position, ...) and optimizer state (optim_<step>_
 Zero-padded step numbers keep files sorted. Under DDP every rank holds identical model weights, so only
 rank 0 writes the model + metadata; the optimizer state is different per rank (see below) so all write.
 """
-def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
+def save_checkpoint(
+    checkpoint_dir: str,
+    step: int,
+    model_data: dict[str, Tensor],
+    optimizer_data: dict[str, Any] | None,
+    meta_data: dict[str, Any],
+    rank: int = 0,
+) -> None:
     if rank == 0:
         os.makedirs(checkpoint_dir, exist_ok=True)
         # Save the model state parameters
@@ -95,7 +104,13 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
 (e.g. CPU on a laptop, even if saved from GPUs). Optimizer state is optional: it is only needed to resume
 training, not for inference/eval, and is loaded only for this rank's shard.
 """
-def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
+def load_checkpoint(
+    checkpoint_dir: str,
+    step: int,
+    device: torch.device,
+    load_optimizer: bool = False,
+    rank: int = 0,
+) -> tuple[dict[str, Tensor], dict[str, Any] | None, dict[str, Any]]: # [AI] (model_data, optimizer_data, meta_data)
     # Load the model state
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
     model_data = torch.load(model_path, map_location=device)
@@ -115,7 +130,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
 [AI] INTENT: reconstruct a ready-to-use GPT from a checkpoint directory + step. Handles dtype conversion,
 torch.compile key prefixes, old-checkpoint patching, memory-efficient initialization and tokenizer loading.
 """
-def build_model(checkpoint_dir, step, device, phase):
+def build_model(checkpoint_dir: str, step: int, device: torch.device, phase: str) -> tuple[GPT, RustBPETokenizer, dict[str, Any]]:
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -179,13 +194,13 @@ def build_model(checkpoint_dir, step, device, phase):
 [AI] Heuristic default when the user doesn't name a model: pick the deepest one ('d<depth>' tags such as d12,
 d20, where depth = number of transformer layers), else the most recently modified directory.
 """
-def find_largest_model(checkpoints_dir):
+def find_largest_model(checkpoints_dir: str) -> str:
     # attempt to guess the model tag: take the biggest model available
     model_tags = [f for f in os.listdir(checkpoints_dir) if os.path.isdir(os.path.join(checkpoints_dir, f))]
     if not model_tags:
         raise FileNotFoundError(f"No checkpoints found in {checkpoints_dir}")
     # 1) normally all model tags are of the form d<number>, try that first:
-    candidates = []
+    candidates: list[tuple[int, str]] = []
     for model_tag in model_tags:
         """
         [AI] re.match anchors at the start of the string, so 'd20' -> depth 20 (names like 'abc_d20' are not
@@ -204,7 +219,7 @@ def find_largest_model(checkpoints_dir):
 
 
 # [AI] Checkpoint files are named model_<step>.pt; parse the step numbers and return the maximum (latest).
-def find_last_step(checkpoint_dir):
+def find_last_step(checkpoint_dir: str) -> int:
     # Look into checkpoint_dir and find model_<step>.pt with the highest step
     checkpoint_files = [f for f in os.listdir(checkpoint_dir) if re.search(r'model_(\d+)\.pt$', f)]
     if not checkpoint_files:
@@ -219,7 +234,13 @@ def find_last_step(checkpoint_dir):
 [AI] Convenience layer: resolves defaults (largest model tag, latest step) and then builds the model.
 Layout on disk: <checkpoints_dir>/<model_tag>/{model,meta,optim}_<step>...
 """
-def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None):
+def load_model_from_dir(
+    checkpoints_dir: str,
+    device: torch.device,
+    phase: str,
+    model_tag: str | None = None,
+    step: int | None = None,
+) -> tuple[GPT, RustBPETokenizer, dict[str, Any]]:
     if model_tag is None:
         # guess the model tag by defaulting to the largest model
         model_tag = find_largest_model(checkpoints_dir)
@@ -238,7 +259,7 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
 [AI] `source` names the training stage whose checkpoints to use: 'base' = pretrained base model, 'sft' = after
 supervised fine-tuning (chat format), 'rl' = after reinforcement learning. Each stage has its own folder.
 """
-def load_model(source, *args, **kwargs):
+def load_model(source: str, *args: Any, **kwargs: Any) -> tuple[GPT, RustBPETokenizer, dict[str, Any]]:
     model_dir = {
         "base": "base_checkpoints",
         "sft": "chatsft_checkpoints",
@@ -252,7 +273,7 @@ def load_model(source, *args, **kwargs):
 [AI] Loads only this rank's optimizer shard (to resume training) without rebuilding the model.
 Returns None if no optimizer checkpoint exists, so callers can fall back to a fresh optimizer.
 """
-def load_optimizer_state(source, device, rank, model_tag=None, step=None):
+def load_optimizer_state(source: str, device: torch.device, rank: int, model_tag: str | None = None, step: int | None = None) -> dict[str, Any] | None:
     """Load just the optimizer shard for a given rank, without re-loading the model."""
     model_dir = {
         "base": "base_checkpoints",

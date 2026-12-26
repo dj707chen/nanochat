@@ -3,8 +3,12 @@
 A number of functions that help with evaluating a base model.
 """
 import math
+from collections.abc import Iterable
 import torch
 import torch.distributed as dist
+from torch import Tensor
+
+from nanochat.gpt import GPT
 
 # [AI] no_grad: evaluation needs no gradients, so autograd does not record the graph; this saves memory and time.
 """
@@ -16,7 +20,7 @@ Args: batches = iterable yielding (x, y) of shape (B, T); steps = how many batch
 token_bytes = (vocab_size,) tensor of byte lengths per token id (0 for special tokens).
 """
 @torch.no_grad()
-def evaluate_bpb(model, batches, steps, token_bytes):
+def evaluate_bpb(model: GPT, batches: Iterable[tuple[Tensor, Tensor]], steps: int, token_bytes: Tensor) -> float:
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -45,7 +49,7 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     for _ in range(steps):
         x, y = next(batch_iter)
         # [AI] With targets given, the model returns a per-token loss (no averaging) of shape (B, T).
-        loss2d = model(x, y, loss_reduction='none') # (B, T)
+        loss2d: Tensor = model(x, y, loss_reduction='none') # (B, T)
         loss2d = loss2d.view(-1) # flatten
         y = y.view(-1) # flatten
         """

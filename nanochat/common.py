@@ -7,6 +7,8 @@ import os
 import re
 import logging
 import urllib.request
+from collections.abc import Callable
+from typing import Any
 import torch
 import torch.distributed as dist
 from filelock import FileLock
@@ -25,7 +27,7 @@ _DTYPE_MAP = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": t
 [AI] INTENT: pick the dtype used for compute. Priority: explicit env var > CUDA capability > fp32 fallback.
 Returns (dtype, human-readable reason string) so the reason can be logged by training scripts.
 """
-def _detect_compute_dtype():
+def _detect_compute_dtype() -> tuple[torch.dtype, str]:
     env = os.environ.get("NANOCHAT_DTYPE")
     if env is not None:
         return _DTYPE_MAP[env], f"set via NANOCHAT_DTYPE={env}"
@@ -67,7 +69,7 @@ class ColoredFormatter(logging.Formatter):
     [AI] Called by the logging machinery once per log record. Note: this mutates record.levelname in place
     (the colored string replaces the plain name) before the base class builds the final line.
     """
-    def format(self, record):
+    def format(self, record: logging.LogRecord) -> str:
         # Add color to the level name
         levelname = record.levelname
         if levelname in self.COLORS:
@@ -88,7 +90,7 @@ class ColoredFormatter(logging.Formatter):
 [AI] INTENT: install one colored console handler on the root logger, so every module's `logging.getLogger(...)`
 inherits it and prints timestamped, colored INFO-level messages.
 """
-def setup_default_logging():
+def setup_default_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(ColoredFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
     logging.basicConfig(
@@ -104,7 +106,7 @@ logger = logging.getLogger(__name__)
 [AI] INTENT: single place that decides where nanochat stores everything it generates (downloaded data shards,
 tokenizer, checkpoints, eval bundles). Defaults to ~/.cache/nanochat; override with NANOCHAT_BASE_DIR.
 """
-def get_base_dir():
+def get_base_dir() -> str:
     # co-locate nanochat intermediates with other cached data in ~/.cache (by default)
     if os.environ.get("NANOCHAT_BASE_DIR"):
         nanochat_dir = os.environ.get("NANOCHAT_BASE_DIR")
@@ -122,7 +124,7 @@ exactly one process download while the others wait; afterwards the others see th
 work. This is 'double-checked locking': check cheaply without the lock, then re-check once the lock is
 held.
 """
-def download_file_with_lock(url, filename, postprocess_fn=None):
+def download_file_with_lock(url: str, filename: str, postprocess_fn: Callable[[str], None] | None = None) -> str:
     """
     Downloads a file from a URL to a local path in the base directory.
     Uses a lock file to prevent concurrent downloads among multiple ranks.
@@ -167,12 +169,12 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
 Printing from every rank would repeat each message N times, so only rank 0 prints. Without torchrun the
 env var is absent and we default to rank 0 (i.e. single-process runs print normally).
 """
-def print0(s="",**kwargs):
+def print0(s: str = "", **kwargs: Any) -> None:
     ddp_rank = int(os.environ.get('RANK', 0))
     if ddp_rank == 0:
         print(s, **kwargs)
 
-def print_banner():
+def print_banner() -> None:
     # Cool DOS Rebel font ASCII banner made with https://manytools.org/hacker-tools/ascii-banner/
     banner = """
                                                        █████                █████
@@ -211,7 +213,7 @@ def is_ddp_initialized() -> bool:
 (False, 0, 0, 1): one process, rank 0, world size 1, so the same code path works for both modes.
 Data loaders use rank/world_size to decide which slice of the data each process reads.
 """
-def get_dist_info():
+def get_dist_info() -> tuple[bool, int, int, int]:
     if is_ddp_requested():
         # We rely on torchrun's env to decide if we SHOULD init.
         # (Initialization itself happens in compute init.)
@@ -227,7 +229,7 @@ def get_dist_info():
 [AI] INTENT: choose the best available accelerator. CUDA = NVIDIA GPU, MPS = Apple-silicon GPU (Metal),
 CPU = fallback (slow but always works).
 """
-def autodetect_device_type():
+def autodetect_device_type() -> str:
     # prefer to use CUDA if available, otherwise use MPS, otherwise fallback on CPU
     if torch.cuda.is_available():
         device_type = "cuda"
@@ -243,7 +245,7 @@ def autodetect_device_type():
 torchrun on CUDA) the distributed process group. Returns the info needed to partition work across ranks
 plus the torch.device this process should put its tensors on.
 """
-def compute_init(device_type="cuda"): # cuda|cpu|mps
+def compute_init(device_type: str = "cuda") -> tuple[bool, int, int, int, torch.device]: # cuda|cpu|mps
     """Basic initialization that we keep doing over and over, so make common."""
 
     assert device_type in ["cuda", "mps", "cpu"], "Invalid device type atm"
@@ -297,7 +299,7 @@ def compute_init(device_type="cuda"): # cuda|cpu|mps
     return is_ddp_requested, ddp_rank, ddp_local_rank, ddp_world_size, device
 
 # [AI] Tear down the NCCL process group so the process exits cleanly (no-op if DDP was never initialized).
-def compute_cleanup():
+def compute_cleanup() -> None:
     """Companion function to compute_init, to clean things up before script exit"""
     if is_ddp_initialized():
         dist.destroy_process_group()
@@ -308,11 +310,11 @@ def compute_cleanup():
 """
 class DummyWandb:
     """Useful if we wish to not use wandb but have all the same signatures"""
-    def __init__(self):
+    def __init__(self) -> None:
         pass
-    def log(self, *args, **kwargs):
+    def log(self, *args: Any, **kwargs: Any) -> None:
         pass
-    def finish(self):
+    def finish(self) -> None:
         pass
 
 # hardcoded BF16 peak flops for various GPUs
