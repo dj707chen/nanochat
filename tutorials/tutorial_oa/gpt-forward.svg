@@ -1,0 +1,238 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="2798" viewBox="0 0 1280 2798" role="img" aria-labelledby="title description">
+  <title id="title">NanoChat GPT.forward — tensor shapes and function calls</title>
+  <desc id="description">Read from top to bottom. Dashed lines carry the unchanged input around each branch. Token IDs become normalized embeddings. Each block blends in the starting features, adds causal attention and adds an MLP. A vocabulary projection returns token scores if targets are absent. With targets, cross-entropy returns one loss or a flat array. An optional cache stores keys, values and the last normalized token embedding in place.</desc>
+  <defs>
+    <style>
+      text {font-size:22px; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill:#20374e}
+      .title {font-size:38px; font-weight:700; fill:#122b44}
+      .label {font-size:24px; font-weight:700; fill:#152f49}
+      .detail {font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-weight:400; font-size:20px; fill:#39536d}
+      .id,.code,.shape,.sig,.num {font-family:Menlo,Consolas,"Liberation Mono",monospace}
+      .sig {font-size:23px; font-weight:700; fill:#fff}
+      .id {font-size:22px; font-weight:700; fill:#174e9b}
+      .code {font-size:21px}
+      .shape {font-size:21px; font-weight:700; fill:#075f58}
+      .num {font-size:17px; fill:#52697e}
+      .teal {fill:#07665e}
+      .blue {fill:#154f9e}
+      .purple {fill:#66459a}
+      .rust {fill:#98400c}
+      .white {fill:#fff}
+      .stage {fill:#f6f8fb; stroke:#b2c3d4; stroke-width:1.6}
+      .layer {fill:#eaf2ff; stroke:#84abdf; stroke-width:1.7}
+      .state {fill:#e8f7f3; stroke:#75b7ac; stroke-width:1.7}
+      .saved {fill:#f4f0fc; stroke:#b39bd6; stroke-width:1.7}
+      .objective {fill:#fff3e5; stroke:#e2aa72; stroke-width:1.7}
+      .flow,.side,.skip {fill:none; stroke-width:2.8; stroke-linejoin:round}
+      .flow {stroke:#34516c; marker-end:url(#tip)}
+      .side {stroke:#34516c}
+      .skip {stroke:#7355a6; stroke-dasharray:8 5; marker-end:url(#skip-tip)}
+      .sum {fill:#fff; stroke:#7355a6; stroke-width:2.5}
+      .rule {stroke:#c4d1de; stroke-width:1.4}
+    </style>
+    <marker id="tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#34516c"/>
+    </marker>
+    <marker id="skip-tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#7355a6"/>
+    </marker>
+  </defs>
+  <rect width="1280" height="2798" fill="#fff"/>
+
+  <!-- [Codex] Keep Python objects separate from tensor shapes. Lines refer to the annotated nanochat/gpt.py. -->
+  <g id="inputs">
+    <text class="title" x="34" y="53">Inside <tspan font-family="Menlo, Consolas, monospace">GPT.forward</tspan></text>
+    <text class="code" x="1246" y="50" text-anchor="end">nanochat/gpt.py · 551–638</text>
+    <rect x="34" y="79" width="1212" height="62" rx="11" fill="#173451"/>
+    <text class="sig" x="58" y="119">forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean')</text>
+    <text class="id" x="54" y="181">self</text>
+    <text class="code" x="308" y="181">GPT object</text>
+    <text x="626" y="181">Holds the layers, weights, configuration and rotary tables.</text>
+    <path class="rule" d="M34 198H1246"/>
+    <text class="id" x="54" y="229">idx</text>
+    <text class="shape" x="308" y="229">[B,T] <tspan class="detail">· integer IDs</tspan></text>
+    <text x="626" y="229">The tokens supplied in this call, in sequence order.</text>
+    <path class="rule" d="M34 246H1246"/>
+    <text class="id rust" x="54" y="277">targets</text>
+    <text class="shape" x="308" y="277">[B,T] <tspan class="detail">· int64 or None</tspan></text>
+    <text x="626" y="277">Next-token IDs, already shifted. A −1 skips that label.</text>
+    <path class="rule" d="M34 294H1246"/>
+    <text class="id teal" x="54" y="325">kv_cache</text>
+    <text class="code" x="308" y="325">KVCache or None</text>
+    <text x="626" y="325">Reuses the prefix and saves new keys and values in place.</text>
+    <path class="rule" d="M34 342H1246"/>
+    <text class="id rust" x="54" y="373">loss_reduction</text>
+    <text class="code" x="308" y="373">str</text>
+    <text x="626" y="373">With targets, choose 'mean', 'sum' or 'none'.</text>
+    <rect x="34" y="400" width="1212" height="93" rx="12" fill="#f0f4f8"/>
+    <text class="detail" x="54" y="435"><tspan class="id">B</tspan> sequences    ·    <tspan class="id">T</tspan> new positions    ·    <tspan class="id">C</tspan> features    ·    <tspan class="id">L</tspan> blocks    ·    <tspan class="id">H</tspan> query heads    ·    <tspan class="id">Hkv</tspan> key/value heads    ·    <tspan class="id">D = C/H</tspan> per head</text>
+    <text class="detail" x="54" y="472"><tspan class="id">T0</tspan> cached positions    ·    <tspan class="id">S</tspan> cache capacity    ·    <tspan class="id">Vocab</tspan> actual tokens    ·    <tspan class="id">P</tspan> vocabulary padded to a multiple of 64 by default</text>
+  </g>
+
+  <!-- [Codex] Token and position lookups use different axes. Rotary slices are shared by all attention layers. -->
+  <g id="embed">
+    <text x="34" y="538" class="label">1   Prepare the token vectors and positions</text>
+    <text x="1246" y="538" class="num" text-anchor="end">555–600</text>
+    <rect x="34" y="560" width="647" height="132" rx="12" class="layer"/>
+    <text x="56" y="597" class="id">x = self.transformer.wte(idx)</text>
+    <text x="56" y="633" class="code">x = norm(x.to(COMPUTE_DTYPE))</text>
+    <text x="56" y="669"><tspan class="shape">[B,T,C]</tspan>  ·  One RMS-normalized vector per position.</text>
+    <rect x="707" y="560" width="539" height="132" rx="12" class="state"/>
+    <text x="729" y="597" class="id teal">T0 <tspan class="detail">· 0 if uncached, else</tspan> kv_cache.get_pos()</text>
+    <text x="729" y="633" class="code">cos_sin <tspan class="detail">· slice cos and sin at</tspan> T0:T0+T</text>
+    <text x="729" y="669"><tspan class="shape">[1,T,1,D/2]</tspan> each  ·  Rotary factors for q and k.</text>
+    <path class="flow" d="M357 692V721"/>
+    <rect x="34" y="723" width="647" height="182" rx="12" class="stage"/>
+    <text x="56" y="759" class="label">Mix in the previous token</text>
+    <text x="658" y="759" text-anchor="end" class="detail">Uncached calls need T &gt; 1.</text>
+    <text x="56" y="794" class="code" style="font-size:18px">gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(</text>
+    <text x="101" y="823" class="code" style="font-size:18px">self.smear_gate(x[:, 1:, :24]))</text>
+    <text x="56" y="858"><tspan class="shape">[B,T−1,1]</tspan> <tspan class="detail">· For T &gt; 1, keep position 0 unchanged.</tspan></text>
+    <text x="56" y="888" class="code">x[:, 1:] + gate * x[:, :-1] <tspan class="detail">· keep x shaped</tspan> <tspan class="shape">[B,T,C]</tspan></text>
+    <rect x="707" y="723" width="539" height="182" rx="12" class="state"/>
+    <text x="729" y="759" class="label teal">With a cache, read prev_embedding</text>
+    <text x="729" y="794" class="code">x_pre_smear <tspan class="shape">[B,1,C]</tspan> <tspan class="detail">or None</tspan></text>
+    <text x="729" y="825" class="detail">Store the last unmixed vector in prev_embedding.</text>
+    <text x="729" y="856" class="detail">With one new token and a saved predecessor</text>
+    <text x="729" y="887" class="code">x = x + gate * x_pre_smear <tspan class="detail">· gate</tspan> <tspan class="shape">[B,1,1]</tspan></text>
+    <path class="flow" d="M357 905V948"/>
+    <text x="378" y="934" class="id purple">x0 = x   <tspan class="shape">[B,T,C]</tspan> <tspan class="detail">· Keep the mixed starting features for every block.</tspan></text>
+  </g>
+
+  <!-- [Codex] The loop prepares each block's arguments. Two dashed bypasses below implement residual addition. -->
+  <g id="loop">
+    <rect x="34" y="950" width="1212" height="1115" rx="18" fill="#f9fbfe" stroke="#91aac4" stroke-width="2"/>
+    <text class="label" x="56" y="991">2   Repeat for every block</text>
+    <text x="1219" y="990" class="code" text-anchor="end">for i, block in enumerate(self.transformer.h)</text>
+    <text x="56" y="1032" class="id">x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0</text>
+    <text x="1218" y="1032" class="shape" text-anchor="end">[B,T,C]</text>
+    <text x="56" y="1067" class="code">ve = self.value_embeds[str(i)](idx).to(x.dtype)</text>
+    <text x="1218" y="1067" text-anchor="end" class="detail">Extra token features <tspan class="shape">[B,T,Hkv×D]</tspan> or None</text>
+    <rect x="54" y="1090" width="1172" height="54" rx="9" fill="#173451"/>
+    <text x="76" y="1125" class="sig">x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)</text>
+    <text x="1204" y="1125" text-anchor="end" class="num white">610 → Block.forward · 193–203</text>
+    <path class="flow" d="M650 1144V1169"/>
+    <path class="skip" d="M650 1156H86Q68 1156 68 1174V1743Q68 1760 86 1760H626"/>
+    <circle cx="650" cy="1156" r="4.8" fill="#7355a6"/>
+    <text x="115" y="1196" class="id">self.attn(norm(x), ve, cos_sin, window_size, kv_cache)</text>
+    <text x="1202" y="1196" class="num" text-anchor="end">198 → CausalSelfAttention.forward</text>
+
+    <!-- [Codex] Each projection splits the final axis. Only K and V can share heads across queries. -->
+    <path class="side" d="M650 1209V1221M283 1221H1035"/>
+    <path class="flow" d="M283 1221V1237"/>
+    <path class="flow" d="M650 1221V1237"/>
+    <path class="flow" d="M1035 1221V1237"/>
+    <rect class="layer" x="112" y="1239" width="342" height="114" rx="11"/>
+    <rect class="layer" x="476" y="1239" width="351" height="114" rx="11"/>
+    <rect class="layer" x="849" y="1239" width="372" height="114" rx="11"/>
+    <g text-anchor="middle">
+      <text x="283" y="1272" class="id">q = self.c_q(x).view(…)</text>
+      <text x="283" y="1304" class="shape">[B,T,H,D]</text>
+      <text x="283" y="1334" class="detail">What should I look for?</text>
+      <text x="651" y="1272" class="id">k = self.c_k(x).view(…)</text>
+      <text x="651" y="1304" class="shape">[B,T,Hkv,D]</text>
+      <text x="651" y="1334" class="detail">Which queries can I match?</text>
+      <text x="1035" y="1272" class="id">v = self.c_v(x).view(…)</text>
+      <text x="1035" y="1304" class="shape">[B,T,Hkv,D]</text>
+      <text x="1035" y="1334" class="detail">What information can I send?</text>
+    </g>
+    <path class="flow" d="M283 1353V1376"/>
+    <path class="flow" d="M610 1353V1376"/>
+    <path class="flow" d="M1035 1353V1376"/>
+    <rect x="112" y="1378" width="535" height="118" rx="10" class="state"/>
+    <rect x="666" y="1378" width="555" height="118" rx="10" class="state"/>
+    <text x="132" y="1411" class="id teal">apply_rotary_emb(q, cos, sin)</text>
+    <text x="132" y="1446" class="detail">Rotate q and k, then RMS-normalize each head.</text>
+    <text x="132" y="1478" class="code">q = norm(q) * 1.2 <tspan class="detail">· same for k</tspan></text>
+    <text x="686" y="1411" class="code teal">gate = 3 * torch.sigmoid(self.ve_gate(…))</text>
+    <text x="686" y="1446" class="detail">Reshape ve like v if present. A <tspan class="shape">[B,T,Hkv]</tspan> gate scales it.</text>
+    <text x="686" y="1478" class="code">v = v + gate.unsqueeze(-1) * ve</text>
+
+    <!-- [Codex] The backend can compute weighted sums without allocating all the attention scores. -->
+    <path class="side" d="M379 1496V1514H943V1496"/>
+    <path class="flow" d="M650 1514V1530"/>
+    <rect class="stage" x="112" y="1532" width="1109" height="146" rx="11"/>
+    <text x="132" y="1565" class="id">y = flash_attn.flash_attn_func(q, k, v, …)</text>
+    <text x="1201" y="1565" text-anchor="end" class="detail">No cache</text>
+    <text x="132" y="1599" class="id teal">y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, …)</text>
+    <text x="1201" y="1599" text-anchor="end" class="detail teal">With cache</text>
+    <text x="132" y="1633">Each query compares keys in its causal window. The full score grid would be <tspan class="shape">[B,H,T,T0+T]</tspan>.</text>
+    <text x="132" y="1664" class="detail"><tspan class="shape">y  [B,T,H,D]</tspan>  ·  Each head returns a weighted sum of the values it can read.</text>
+    <text x="1201" y="1664" class="num" text-anchor="end">105–167</text>
+    <path class="flow" d="M650 1678V1695"/>
+    <text x="650" y="1722" text-anchor="middle" class="code">y = y.contiguous().view(B, T, -1)  →  y = self.c_proj(y)  <tspan class="shape">[B,T,C]</tspan></text>
+    <path class="flow" d="M650 1728V1739"/>
+    <circle class="sum" cx="650" cy="1760" r="19"/>
+    <path d="M641 1760H659M650 1751V1769" stroke="#66459a" stroke-width="3"/>
+    <text x="692" y="1768" class="id purple">x = x + y</text>
+    <text x="1200" y="1768" text-anchor="end" class="detail">Add attention to the block input.</text>
+
+    <!-- [Codex] The second shortcut carries the updated stream around the position-wise MLP. -->
+    <path class="flow" d="M650 1779V1810"/>
+    <path class="skip" d="M650 1793H86Q68 1793 68 1811V1934Q68 1951 86 1951H626"/>
+    <circle cx="650" cy="1793" r="4.8" fill="#7355a6"/>
+    <rect x="112" y="1812" width="1109" height="104" rx="11" class="layer"/>
+    <text x="132" y="1845" class="id">self.mlp(norm(x))</text>
+    <text x="390" y="1845" class="detail">Expand and transform each position independently.</text>
+    <text x="1201" y="1845" class="num" text-anchor="end">202 → MLP.forward · 176–184</text>
+    <text x="132" y="1891" class="code">self.c_fc(x) <tspan class="shape">[B,T,4C]</tspan> → F.relu(x).square() → self.c_proj(x) <tspan class="shape">[B,T,C]</tspan></text>
+    <path class="flow" d="M650 1916V1930"/>
+    <circle class="sum" cx="650" cy="1951" r="19"/>
+    <path d="M641 1951H659M650 1942V1960" stroke="#66459a" stroke-width="3"/>
+    <text x="692" y="1959" class="id purple">x = x + self.mlp(norm(x))</text>
+    <text x="1201" y="1959" class="shape" text-anchor="end">[B,T,C]</text>
+    <path class="flow" d="M650 1970V1986"/>
+    <rect x="54" y="1988" width="1172" height="58" rx="10" class="saved"/>
+    <text x="75" y="2025" class="id purple">x_backout = x <tspan class="shape">[B,T,C]</tspan></text>
+    <text x="440" y="2025" class="detail">Save this result at <tspan class="code">i == backout_layer</tspan> (index <tspan class="code">n_layer // 2</tspan>).</text>
+  </g>
+
+  <!-- [Codex] Project once after the loop. Crop the padded columns before the float32 soft cap. -->
+  <g id="readout">
+    <path class="flow" d="M650 2065V2119"/>
+    <text x="34" y="2104" class="label">3   Score the next token after each position</text>
+    <text x="1246" y="2104" class="num" text-anchor="end">616–627</text>
+    <rect x="34" y="2121" width="1212" height="199" rx="12" class="layer"/>
+    <text x="55" y="2159" class="id purple">x = x - self.backout_lambda.to(x.dtype) * x_backout</text>
+    <text x="1220" y="2159" class="detail" text-anchor="end">If saved, remove a learned share.</text>
+    <text x="55" y="2195" class="code">x = norm(x) <tspan class="shape">[B,T,C]</tspan>   →   logits = self.lm_head(x) <tspan class="shape">[B,T,P]</tspan></text>
+    <text x="1220" y="2195" text-anchor="end" class="detail">Includes padding IDs.</text>
+    <text x="55" y="2231" class="code">logits = logits[..., :self.config.vocab_size]   →   logits = logits.float()</text>
+    <text x="55" y="2267" class="code">logits = softcap * torch.tanh(logits / softcap)</text>
+    <text x="1220" y="2267" text-anchor="end" class="code">softcap = 15</text>
+    <text x="55" y="2303" class="detail"><tspan class="shape">[B,T,Vocab]</tspan>  ·  Discard padding and smoothly limit extreme scores in float32.</text>
+  </g>
+
+  <!-- [Codex] Only the presence of targets selects the return value. Cache updates are side effects of attention. -->
+  <g id="returns">
+    <path class="side" d="M650 2320V2343M277 2343H902"/>
+    <path class="flow" d="M277 2343V2365"/>
+    <path class="flow" d="M902 2343V2365"/>
+    <rect x="34" y="2367" width="486" height="232" rx="13" class="layer"/>
+    <text x="56" y="2405" class="id">targets is None</text>
+    <text x="497" y="2405" class="num" text-anchor="end">636–638</text>
+    <text x="56" y="2450" class="label">Return <tspan class="id">logits</tspan> <tspan class="shape">[B,T,Vocab]</tspan></text>
+    <text x="56" y="2492">Each row holds next-token scores.</text>
+    <text x="56" y="2530" class="code">logits[:, -1, :] <tspan class="shape">[B,Vocab]</tspan></text>
+    <text x="56" y="2569" class="detail">Use this last row to sample outside GPT.</text>
+    <rect x="547" y="2367" width="699" height="232" rx="13" class="objective"/>
+    <text x="569" y="2405" class="id rust">targets is not None</text>
+    <text x="1222" y="2405" class="num" text-anchor="end">629–635</text>
+    <text x="569" y="2446" class="label">Return <tspan class="id rust">loss</tspan> from <tspan class="id rust">F.cross_entropy(…)</tspan></text>
+    <text x="569" y="2482" class="detail">Score each target by its negative log probability. Ignore −1.</text>
+    <text x="569" y="2510" class="detail">Flatten to <tspan class="shape">[B*T,Vocab]</tspan> scores and <tspan class="shape">[B*T]</tspan> labels.</text>
+    <text x="569" y="2544" class="code rust">'mean' / 'sum'</text>
+    <text x="774" y="2544" class="detail"><tspan class="shape">[]</tspan>   One scalar over valid labels.</text>
+    <text x="569" y="2578" class="code rust">'none'</text>
+    <text x="774" y="2578" class="detail"><tspan class="shape">[B*T]</tspan>   Flat losses, zero for −1.</text>
+  </g>
+
+  <g id="cache">
+    <rect x="34" y="2622" width="1212" height="153" rx="12" class="state"/>
+    <text x="56" y="2659" class="label teal">What stays in <tspan class="id teal">kv_cache</tspan> between calls</text>
+    <text x="1223" y="2659" class="num" text-anchor="end">engine.py · 86–129</text>
+    <text x="56" y="2696" class="detail"><tspan class="code">k_cache, v_cache</tspan>  ·  <tspan class="shape">[L,B,S,Hkv,D]</tspan> each. <tspan class="code">get_layer_cache(i)</tspan> gives two <tspan class="shape">[B,S,Hkv,D]</tspan> views.</text>
+    <text x="56" y="2729" class="detail"><tspan class="code">cache_seqlens</tspan>  ·  <tspan class="shape">[B]</tspan> int32 lengths. Only the last attention layer calls <tspan class="code">kv_cache.advance(T)</tspan>.</text>
+    <text x="56" y="2762" class="detail"><tspan class="code">prev_embedding</tspan>  ·  <tspan class="shape">[B,1,C]</tspan> after a call. GPT updates the cache in place and returns only logits or loss.</text>
+  </g>
+</svg>

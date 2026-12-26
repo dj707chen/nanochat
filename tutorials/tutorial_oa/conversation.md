@@ -283,3 +283,44 @@ The Python scripts and HTML example are identical. The Markdown files differ onl
 The top-level folder is gone. All 172 local links in the retained guide and transcript resolve, and the debugger now stops after backpropagation. I’m testing the remaining examples in a temporary environment because the existing `.venv` still has the PyTorch syntax error.
 
 Removed the duplicate top-level directory and kept `tutorials/tutorial_oa/`. I updated the commands, links, and VS Code debugger configuration. All three tutorial programs passed in a temporary environment. The original `.venv` remains unchanged and still has a PyTorch syntax error in `sparse.py` at line 155.
+
+## 11. Copying the tutorial to master
+
+### User
+
+can you copy the files under /Users/weiping/AI/nanochat/tutorials/tutorial_oa to branch master?
+
+*Repository note. Commit `dc85e6f` on `master` records the earlier sync of the tutorial and diagrams from `tutorial_oa`.*
+
+## 12. Tracing GPT.forward
+
+### User
+
+Create a diagram to illustrate nanochat.GPT.forward function:
+
+- each input parameter's purpose, what it holds, dimensions;
+- each output parameter's purpose, what it holds, dimensions;
+- Do the same for main intermediate variables;
+- Associate the layers the computation travels with precise variables, function call.
+
+### Assistant
+
+I’ll trace `GPT.forward` through the model and attention code, then check the tensor shapes for training, prompt processing, and one-token decoding before adding the diagram to the tutorial.
+
+Two details will affect how the diagram reads. `targets` selects what the model returns, and `kv_cache` changes what attention can read. I’ll show those separately, including the flat `[B*T]` loss returned by `loss_reduction='none'`.
+
+I verified the shapes on the tutorial model and a five-layer model with grouped-query attention. In the tutorial, decoding `is` after caching `red dot` produced `[2,1,5]` logits. They matched the scores at position 2 of the full `[2,4,5]` pass exactly.
+
+I’m drawing the two residual additions separately so readers can see which `x` goes into each `norm(x)`. The diagram will also show when the model saves `x0` and `x_backout`, and where it uses them again.
+
+The first render is ready. I’m adding a worked example beside it so readers can follow `is` through a full pass and a cached call, then compare the same five scores in both outputs.
+
+The tutorial now links the diagram to the exact Python calls. I’ll rerun the five-token lab and check the SVG and source links, including the paths for cached attention and all three loss reductions.
+
+The lab passed, including the check that changing a future token leaves earlier predictions unchanged. I also checked all 113 diagram labels in Chrome for overlap and verified the tutorial’s local links. I’ll finish by saving this exchange in the tutorial transcript.
+
+[Open the GPT.forward diagram](gpt-forward.svg) · [Read the worked example](README.md#read-the-forward-pass-from-the-outside-in)
+
+The diagram maps each input, intermediate tensor and return value to its purpose, shape and Python call. Dashed arrows show the two residual additions. The cache panel shows what persists between calls.
+
+I verified the shapes and all three loss reductions on CPU. In the five-token lab, the cached prediction for `is` matched the full pass. I saved the diagram, walkthrough and [conversation](conversation.md) on `tutorial_oa`. I left `master` unchanged.

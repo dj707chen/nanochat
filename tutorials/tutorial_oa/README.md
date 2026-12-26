@@ -15,7 +15,7 @@ You need Python functions, classes, loops and basic arrays. A **tensor** is a mu
 |---|---|
 | [1. Set up macOS](#1-set-up-macos) | Use one Python environment in VS Code or Grok Build. |
 | [2. Run the five-token lab](#2-run-the-five-token-lab) | Train on two sentences without downloading any text. Set breakpoints. |
-| [3. Follow the tensors](#3-follow-the-tensors) | Go from IDs to vectors and find the Transformer in the code. |
+| [3. Follow the tensors](#3-follow-the-tensors) | Go from IDs to predictions with the [GPT.forward diagram](gpt-forward.svg). |
 | [4. Calculate attention](#4-calculate-attention) | Work out Q, K, V and a causal mask by hand, then compare with a real head. |
 | [5. Read a block](#5-read-a-block) | Separate residual addition, RMSNorm and the feed-forward network. |
 | [6. Follow the gradient](#6-follow-the-gradient) | Understand the loss, backpropagation and the first update. |
@@ -212,33 +212,63 @@ NanoChat is a **decoder-only Transformer**. The same sequence provides both the 
 
 Calling `model(x, y)` asks PyTorch to invoke this module’s forward pass with `idx=x` and `targets=y`. Inside `GPT.forward`, the name `x` is reused for floating-point vectors. In the training script `x` holds integer IDs. Check the dtype when you change stack frames.
 
-<details>
-<summary>Text version of the forward pass with tensor shapes</summary>
+**Read the dashed purple lines as shortcuts.** In each block, put a finger on `x` before the attention call. Its normalized copy takes the path through Q, K and V. The original travels down the dashed line to the first plus sign. The **sum** now becomes the input to both paths around the MLP.
 
-```text
-token IDs  [B,T]                         optional targets  [B,T]
-    ↓                                                       │
-wte lookup → RMSNorm → previous-token mix                   │
-    ↓                                                       │
-x0 and residual stream  [B,T,C]                             │
-    ↓                                                       │
-repeat for each block                                       │
-    ├─ blend stream with x0                                 │
-    ├─ add attention applied to normalized features         │
-    └─ add MLP applied to normalized features               │
-    ↓                                                       │
-subtract a scaled saved stream → RMSNorm                    │
-    ↓                                                       │
-lm_head → crop vocabulary padding → soft cap                │
-    ↓                                                       ↓
-logits [B,T,Vocab] ──── with targets ───────────────→ mean loss
-    │
-    └─ without targets → take final row → select next ID
-```
+[![GPT.forward from token IDs to next-token scores or loss. Each box names a call and shows tensor shapes. Dashed arrows trace the two residual additions. The last panel lists the tensors updated in the optional cache.](gpt-forward.svg)](gpt-forward.svg)
+
+[Open the full-size diagram](gpt-forward.svg) · [GPT.forward](../../nanochat/gpt.py#L551-L638) · [Block.forward](../../nanochat/gpt.py#L193-L203) · [KVCache](../../nanochat/engine.py#L86-L129)
+
+**Which tensor comes back?** `targets` selects the return value even in evaluation mode. Without labels, you get a row of next-token scores for every input position. With labels, you get the loss. Supplying a cache lets attention reuse earlier keys and values. The same cache object holds the updates after the call.
+
+**Follow `is` through two ways of predicting the next word.** In [the lab](trace.py#L72-L108), `T0` counts tokens already stored, and `T` counts tokens supplied now. The table shows the first sentence. The second runs alongside it, so `B = 2`.
+
+| Call | First input row | `T0` | `T` | Query shape in one block | Return shape |
+|---|---|---|---|---|---|
+| `logits = model(x)` | `red dot is red` | 0 | 4 | `[2,4,2,16]` | `[2,4,5]` |
+| `model(x[:, :2], kv_cache=cache)` | `red dot` | 0 | 2 | `[2,2,2,16]` | `[2,2,5]` |
+| `decoded = model(x[:, 2:3], kv_cache=cache)` | `is` | 2 | 1 | `[2,1,2,16]` | `[2,1,5]` |
+
+Compare `decoded[0, 0]` with `logits[0, 2]`. Both contain five scores for the word **after** `is`. In the full pass the causal mask hides the last `red`. In the cached pass the model has only seen `red dot is`. Position 0 of this one-token call uses rotary position `T0 + 0 = 2`, so the two computations agree up to rounding.
+
+<details>
+<summary>Trace the diagram in the debugger with exact calls, shapes and source links</summary>
+
+**Names in the diagram.** `L = config.n_layer`, `C = config.n_embd`, `H = config.n_head`, `Hkv = config.n_kv_head` and `D = C // H`. The lab uses `L = 2`, `C = 32`, `H = Hkv = 2` and `D = 16`. The actual vocabulary has `Vocab = 5` entries. Its padded size is `P = 64`. The cache has room for `S = 4` positions per sequence.
+
+| Location | Variable or call | What to inspect |
+|---|---|---|
+| [Arguments](../../nanochat/gpt.py#L551-L555) | `B, T = idx.size()` | `self` is the GPT instance. `idx` holds integer IDs in `[B,T]`. The [caller shifts the labels](trace.py#L121-L126) so `targets[b,t]` names the token that follows `idx[b,t]`. |
+| [Positions](../../nanochat/gpt.py#L564-L565) | `T0 = 0 if kv_cache is None else kv_cache.get_pos()` | `cos_sin` is a pair of slices, `self.cos[:, T0:T0+T]` and its sine counterpart. Each is `[1,T,1,D/2]`. Batch elements and heads share the same rotations. |
+| [Lookup](../../nanochat/gpt.py#L570-L572) | `self.transformer.wte(idx)`, `x.to(COMPUTE_DTYPE)`, `norm(x)` | All three produce `[B,T,C]`. The first gathers rows, the second selects the arithmetic precision, and [RMSNorm](../../nanochat/gpt.py#L45-L49) rescales the last axis. |
+| [Previous token](../../nanochat/gpt.py#L577-L595) | `self.smear_gate(x[:, 1:, :24])` | With `T > 1`, the sigmoid and `self.smear_lambda` give a weight `gate` of shape `[B,T-1,1]`. `torch.cat` preserves the first vector and adds a weighted predecessor at each later position. An uncached call requires `T > 1`. |
+| [One-token case](../../nanochat/gpt.py#L586-L595) | `x_pre_smear = kv_cache.prev_embedding` | Save the new `x[:, -1:, :]` for next time. With `T = 1` and a saved predecessor, `self.smear_gate(x[:, :, :24])` gives one weight per sequence, `[B,1,1]`. With an empty cache, skip the addition. |
+| [Block input](../../nanochat/gpt.py#L600-L610) | `x0 = x`, then `x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0` | Two learned scalars blend current and starting features. Both streams have shape `[B,T,C]`. The [window](../../nanochat/gpt.py#L354-L383) for block `i` is a pair `(left, 0)` limiting how far back each query reads. |
+| [Value lookup](../../nanochat/gpt.py#L608-L610) | `self.value_embeds[str(i)](idx).to(x.dtype)` | `ve` holds extra token features `[B,T,Hkv*D]` on [alternating layers](../../nanochat/gpt.py#L62-L67). In the lab, `ve` is `None` in block 0 and `[2,4,32]` in block 1 for a full pass. |
+
+**Inside `block(x, ve, cos_sin, self.window_sizes[i], kv_cache)`.** Watch the selected Python frame. Both [calls inside the block](../../nanochat/gpt.py#L193-L203) pass `norm(x)` to a submodule. In that submodule, the local name `x` already holds the normalized features.
+
+| Location | Variable or call | What to inspect |
+|---|---|---|
+| [Projections](../../nanochat/gpt.py#L114-L116) | `self.c_q(x)`, `self.c_k(x)`, `self.c_v(x)` | Each `.view` splits off the head axis. `q` has shape `[B,T,H,D]`. Both `k` and `v` have shape `[B,T,Hkv,D]`. When `Hkv < H`, multiple queries share a key/value head. |
+| [Extra values](../../nanochat/gpt.py#L121-L124) | `gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))` | If `ve` exists, reshape it like `v`. This second `gate` reads 12 features and produces weights `[B,T,Hkv]`. `gate.unsqueeze(-1) * ve` scales each head’s extra message before adding it to `v`. |
+| [Matching](../../nanochat/gpt.py#L128-L135) | `apply_rotary_emb(q, cos, sin)` and `apply_rotary_emb(k, cos, sin)` | The two rotations encode relative position. `norm` rescales each head across `D` channels, then each vector is multiplied by 1.2. Shapes stay fixed. |
+| [Attention](../../nanochat/gpt.py#L140-L160) | `flash_attn.flash_attn_func` or `flash_attn.flash_attn_with_kvcache` | Both get `causal=True` and `window_size=window_size`. The cached call also uses `kv_cache.get_layer_cache(self.layer_idx)`, the new `k` and `v`, and `cache_seqlens`. Only the last layer advances the shared lengths by `T`. |
+| [Mac attention path](../../nanochat/flash_attention.py#L178-L204) | `k_full`, `v_full`, then [`F.scaled_dot_product_attention`](../../nanochat/flash_attention.py#L81-L122) | The filled cache views have shape `[B,T0+T,Hkv,D]`. PyTorch takes heads before time. The wrapper transposes the result back to `y` with shape `[B,T,H,D]`. The full score grid in the diagram is conceptual. The backend can skip storing it. |
+| [Attention output](../../nanochat/gpt.py#L162-L167) | `y.contiguous().view(B, T, -1)`, then `self.c_proj(y)` | Join the heads and mix their messages. The result `[B,T,C]` fits the first residual addition at [line 198](../../nanochat/gpt.py#L198). |
+| [MLP](../../nanochat/gpt.py#L176-L184) | `self.c_fc(x)`, `F.relu(x).square()`, `self.c_proj(x)` | Expand each token to `4C` features, zero negatives, square and project to `C` again. This MLP has its own projection. The second addition at [line 202](../../nanochat/gpt.py#L202) returns `[B,T,C]`. |
+
+**Back in `GPT.forward`.** The loop index starts at zero. In this two-block model `n_layer // 2` is 1, so the saved tensor comes from the last block.
+
+| Location | Variable or call | What to inspect |
+|---|---|---|
+| [Saved features](../../nanochat/gpt.py#L611-L618) | `x_backout = x` when `i == backout_layer` | Save the block output `[B,T,C]` once. After the loop, subtract `self.backout_lambda.to(x.dtype) * x_backout` and apply `norm(x)`. |
+| [Vocabulary](../../nanochat/gpt.py#L623-L627) | `logits = self.lm_head(x)` | The full lab pass gives `[2,4,64]`. Slicing to `self.config.vocab_size` leaves `[2,4,5]`. `logits.float()` and `softcap * torch.tanh(logits / softcap)` smoothly limit scores in float32 with `softcap = 15`. |
+| [Scores](../../nanochat/gpt.py#L636-L638) | `return logits` | When `targets is None`, the caller receives all `[B,T,Vocab]` scores. `logits[:, -1, :]` selects the last row for each sequence. Sampling happens outside this function. |
+| [Loss](../../nanochat/gpt.py#L629-L635) | `F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)` | The lab pairs eight rows with eight labels. `'mean'` and `'sum'` return a scalar `[]`. For `'none'`, element `b*T+t` in the flat `[8]` result is the loss for `targets[b,t]`. A label of `-1` gives zero there and is excluded from the mean. |
 
 </details>
 
-**Shape key.** Each batch contains `B` independent sequences of length `T`. Each position carries `C` features. Attention splits those features across `H` heads of width `D = C / H`. We use `Vocab` for vocabulary size to leave `V` free for the attention values. Indexing starts at zero.
+**Shape key for a full pass.** Each batch contains `B` independent sequences of length `T`. Each position carries `C` features. Attention splits those features across `H` heads of width `D = C / H`. Both examples below use `Hkv = H`. We use `Vocab` for vocabulary size to leave `V` free for the attention values. Indexing starts at zero.
 
 | Stage | Shape | Five-token lab | Text run in section 7 |
 |---|---|---|---|

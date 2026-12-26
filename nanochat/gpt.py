@@ -333,7 +333,7 @@ class GPT(nn.Module):
                 ve.to(dtype=COMPUTE_DTYPE)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
-        # TODO: bump base theta more? e.g. 100K is more common more recently
+        # TODO: bump base theta more? e.g. 100K is more common more recently   [me] the default value of the base parameter is already 100000, the TODO is obsolete
         # autodetect the device from model embeddings
         if device is None:
             device = self.transformer.wte.weight.device
